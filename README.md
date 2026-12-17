@@ -17,21 +17,22 @@ Lightweight, self-hostable secrets manager with strict **frontend/backend separa
 3. **Post-Quantum Hybrid Offline Backups (`X25519 + ML-KEM-768`):**
    - Generate hybrid `pqv-pqpub1:` / `pqv-pqsec1:` keypairs using Go stdlib `crypto/ecdh` (`X25519`) + `crypto/mlkem` (`ML-KEM-768`) + `HKDF-SHA256` + `AES-256-GCM`, export sealed `.pqvault.json` snapshots from the UI, and restore offline with the Go CLI.
 4. **Private-by-Default Access Controls:**
-   - `ALLOW_SELF_SIGNUP=false` by default in production.
-   - Passwords hashed with `Argon2id`; scoped machine tokens (`pqv_...`) stored only as `SHA-256` digests and bound to a single environment (`development`, `staging`, `production`) or `*`.
+   - **No public setup or signup endpoints:** Owner accounts are created strictly server-side via `pqvault create-owner` (direct SQLite + Argon2id), and `ALLOW_SELF_SIGNUP=false` by default.
+   - Optional `EDGE_SHARED_SECRET` enforces `X-PQVault-Edge-Secret` on all `/v1/*` routes so requests bypassing your Cloudflare Worker proxy or Cloudflare Transform Rule are rejected with `403`.
+   - Scoped machine tokens (`pqv_...`) stored only as `SHA-256` digests and bound to a single environment (`development`, `staging`, `production`) or `*`.
 
 ---
 
 ## Architecture
 
 ```text
-Browser / Cloudflare Workers Assets (frontend/)
+Browser / Cloudflare Access (SSO)
         │
         ▼ HTTPS (X25519MLKEM768 TLS 1.3)
-Cloudflare Edge / Tunnel (cloudflared)
+Cloudflare Workers Assets + /v1/* BFF Proxy (adds X-PQVault-Edge-Secret)
         │
-        ▼ http://127.0.0.1:8090
-PQVault Go Server (backend/) ──► SQLite WAL (AES-256-GCM envelope encrypted)
+        ▼ Cloudflare Named Tunnel (outbound-only from VPS)
+http://127.0.0.1:8090 — PQVault Go Server (backend/) ──► SQLite WAL (AES-256-GCM)
         ▲
         └── pqvault CLI (injects secrets directly into process memory)
 ```
@@ -40,10 +41,11 @@ PQVault Go Server (backend/) ──► SQLite WAL (AES-256-GCM envelope encrypte
 
 ## Quick Start (Local Development)
 
-### 1. Start the Go Backend
+### 1. Start the Go Backend & Create Owner Account (Server-Side Only)
 ```sh
 cd backend
 cp .env.example .env
+go run ./cmd/server create-owner --email you@domain.com --name Owner
 go run ./cmd/server
 ```
 Runs on `http://127.0.0.1:8090`.

@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -45,15 +46,14 @@ func NewServer(cfg *config.Config, st *store.Store) *Server {
 	return s
 }
 
-// Handler returns the root HTTP handler wrapped with security headers, CORS, and body limits.
+// Handler returns the root HTTP handler wrapped with security headers, CORS, edge-secret verification, and body limits.
 func (s *Server) Handler() http.Handler {
-	return s.securityHeaders(s.corsMiddleware(s.maxBytesMiddleware(s.mux)))
+	return s.securityHeaders(s.corsMiddleware(s.edgeSecretMiddleware(s.maxBytesMiddleware(s.mux))))
 }
 
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /health", s.handleHealth)
 
-	s.mux.HandleFunc("POST /v1/auth/setup", s.withRateLimit(s.handleSetup))
 	s.mux.HandleFunc("POST /v1/auth/register", s.withRateLimit(s.handleRegister))
 	s.mux.HandleFunc("POST /v1/auth/login", s.withRateLimit(s.handleLogin))
 	s.mux.HandleFunc("GET /v1/auth/me", s.requireUser(s.handleMe))
@@ -84,59 +84,16 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /v1/sdk/secrets", s.handleSDKSecrets)
 }
 
-func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	count, err := s.store.UserCount(r.Context())
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "database unavailable")
-		return
-	}
+func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":         "ok",
 		"service":        "pqvault",
 		"go_version":     runtime.Version(),
 		"pqc_tls":        "X25519MLKEM768",
 		"pqc_backup":     "X25519-ML-KEM-768-HKDF-SHA256-AES-256-GCM",
-		"needs_setup":    count == 0,
 		"signup_enabled": s.cfg.AllowSelfSignup,
+		"edge_protected": s.cfg.EdgeSharedSecret != "",
 	})
-}
-
-func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
-	count, err := s.store.UserCount(r.Context())
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "database error")
-		return
-	}
-	if count > 0 {
-		writeErr(w, http.StatusForbidden, "initial setup already completed")
-		return
-	}
-
-	var req struct {
-		Email    string `json:"email"`
-		Name     string `json:"name"`
-		Password string `json:"password"`
-	}
-	if !decodeJSON(w, r, &req) {
-		return
-	}
-	if strings.TrimSpace(req.Name) == "" {
-		req.Name = "Owner"
-	}
-
-	user, err := s.store.CreateUser(r.Context(), req.Email, req.Name, req.Password, "admin")
-	if err != nil {
-		s.writeStoreErr(w, err)
-		return
-	}
-
-	token, err := auth.SignSession(s.cfg.JWTSecret, user.ID, user.Email, user.Name, user.Role, 24*time.Hour)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "failed to sign session")
-		return
-	}
-	s.store.RecordAudit(r.Context(), "", "user", user.Email, "auth.setup", user.Email, s.clientIP(r), "Initial owner account created")
-	writeJSON(w, http.StatusCreated, map[string]any{"token": token, "user": user})
 }
 
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
@@ -670,13 +627,27 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 			if _, ok := allowed[origin]; ok {
 				w.Header().Set("Access-Control-Allow-Origin", origin)
 				w.Header().Set("Vary", "Origin")
-				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-PQVault-Token")
+				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-PQVault-Token, X-PQVault-Edge-Secret")
 				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 			}
 		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) edgeSecretMiddleware(next http.Handler) http.Handler {
+	expected := []byte(s.cfg.EdgeSharedSecret)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if len(expected) > 0 && strings.HasPrefix(r.URL.Path, "/v1/") {
+			got := []byte(r.Header.Get("X-PQVault-Edge-Secret"))
+			if len(got) != len(expected) || subtle.ConstantTimeCompare(got, expected) != 1 {
+				writeErr(w, http.StatusForbidden, "edge authorization required")
+				return
+			}
 		}
 		next.ServeHTTP(w, r)
 	})

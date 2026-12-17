@@ -4,8 +4,8 @@ export interface HealthInfo {
   go_version: string;
   pqc_tls: string;
   pqc_backup: string;
-  needs_setup: boolean;
   signup_enabled: boolean;
+  edge_protected: boolean;
 }
 
 export interface User {

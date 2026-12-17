@@ -16,9 +16,7 @@ export function AuthScreen({
   onRefreshHealth,
   onAuthenticated,
 }: AuthScreenProps) {
-  const [mode, setMode] = useState<"login" | "setup" | "register">(
-    health?.needs_setup ? "setup" : "login",
-  );
+  const [mode, setMode] = useState<"login" | "register">("login");
   const [serverUrl, setServerUrl] = useState(() => getApiBaseUrl());
   const [showServerConfig, setShowServerConfig] = useState(() => Boolean(healthError));
   const [email, setEmail] = useState("");
@@ -26,8 +24,6 @@ export function AuthScreen({
   const [password, setPassword] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
-
-  const effectiveMode = health?.needs_setup ? "setup" : mode;
 
   async function handleSaveServer(e: React.FormEvent) {
     e.preventDefault();
@@ -47,11 +43,9 @@ export function AuthScreen({
     setSubmitting(true);
     try {
       const res =
-        effectiveMode === "setup"
-          ? await api.setup(email, name || "Owner", password)
-          : effectiveMode === "register"
-            ? await api.register(email, name, password)
-            : await api.login(email, password);
+        mode === "register"
+          ? await api.register(email, name, password)
+          : await api.login(email, password);
       setSessionToken(res.token);
       onAuthenticated(res.user);
     } catch (err) {
@@ -113,16 +107,10 @@ export function AuthScreen({
         <div className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-6 space-y-5 shadow-xl">
           <div>
             <h2 className="text-base font-semibold">
-              {effectiveMode === "setup"
-                ? "Initial Owner Setup"
-                : effectiveMode === "register"
-                  ? "Create Account"
-                  : "Sign in to your vault"}
+              {mode === "register" ? "Create Account" : "Sign in to your vault"}
             </h2>
             <p className="text-xs text-zinc-400 mt-1">
-              {effectiveMode === "setup"
-                ? "No users exist yet. Create the owner account for this instance."
-                : "Encrypted with AES-256-GCM envelope keys & Go ML-KEM-768 PQC transport."}
+              Encrypted with AES-256-GCM envelope keys &amp; Go ML-KEM-768 PQC transport.
             </p>
           </div>
 
@@ -139,7 +127,7 @@ export function AuthScreen({
           )}
 
           <form onSubmit={handleSubmit} className="space-y-4">
-            {(effectiveMode === "setup" || effectiveMode === "register") && (
+            {mode === "register" && (
               <div>
                 <label className="block text-xs font-medium text-zinc-300 mb-1.5">Name</label>
                 <input
@@ -186,15 +174,13 @@ export function AuthScreen({
               <Lock className="h-4 w-4" />
               {submitting
                 ? "Please wait..."
-                : effectiveMode === "setup"
-                  ? "Initialize Vault"
-                  : effectiveMode === "register"
-                    ? "Create Account"
-                    : "Unlock Vault"}
+                : mode === "register"
+                  ? "Create Account"
+                  : "Unlock Vault"}
             </button>
           </form>
 
-          {!health?.needs_setup && health?.signup_enabled && (
+          {health?.signup_enabled && (
             <div className="pt-2 border-t border-zinc-800 text-center">
               <button
                 type="button"

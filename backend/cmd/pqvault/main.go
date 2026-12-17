@@ -78,6 +78,13 @@ func fetchSecrets(baseURL, token, envSlug string) (*sdkResponse, error) {
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
+	if edgeSecret := strings.TrimSpace(os.Getenv("PQVAULT_EDGE_SECRET")); edgeSecret != "" {
+		req.Header.Set("X-PQVault-Edge-Secret", edgeSecret)
+	}
+	if cfID := strings.TrimSpace(os.Getenv("CF_ACCESS_CLIENT_ID")); cfID != "" {
+		req.Header.Set("CF-Access-Client-Id", cfID)
+		req.Header.Set("CF-Access-Client-Secret", strings.TrimSpace(os.Getenv("CF_ACCESS_CLIENT_SECRET")))
+	}
 
 	// Go 1.24+ crypto/tls automatically negotiates X25519MLKEM768 hybrid PQC on TLS 1.3
 	client := &http.Client{Timeout: 15 * time.Second}

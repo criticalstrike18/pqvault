@@ -11,18 +11,16 @@ import (
 
 // Config holds runtime settings for the PQVault backend server.
 type Config struct {
-	ListenHost             string
-	Port                   string
-	AppEnv                 string
-	DBPath                 string
-	MasterKey              []byte
-	JWTSecret              []byte
-	CORSAllowedOrigins     []string
-	AllowSelfSignup        bool
-	TrustProxy             bool
-	BootstrapAdminEmail    string
-	BootstrapAdminPassword string
-	BootstrapAdminName     string
+	ListenHost         string
+	Port               string
+	AppEnv             string
+	DBPath             string
+	MasterKey          []byte
+	JWTSecret          []byte
+	EdgeSharedSecret   string
+	CORSAllowedOrigins []string
+	AllowSelfSignup    bool
+	TrustProxy         bool
 }
 
 // Load reads environment variables (plus optional .env in current working dir) and validates security settings.
@@ -31,15 +29,13 @@ func Load() (*Config, error) {
 
 	appEnv := strings.ToLower(strings.TrimSpace(getEnv("APP_ENV", "development")))
 	cfg := &Config{
-		ListenHost:             getEnv("LISTEN_HOST", "127.0.0.1"),
-		Port:                   getEnv("PORT", "8090"),
-		AppEnv:                 appEnv,
-		DBPath:                 getEnv("DB_PATH", "./data/pqvault.db"),
-		AllowSelfSignup:        parseBool(getEnv("ALLOW_SELF_SIGNUP", "false")),
-		TrustProxy:             parseBool(getEnv("TRUST_PROXY", "false")),
-		BootstrapAdminEmail:    strings.TrimSpace(os.Getenv("BOOTSTRAP_ADMIN_EMAIL")),
-		BootstrapAdminPassword: os.Getenv("BOOTSTRAP_ADMIN_PASSWORD"),
-		BootstrapAdminName:     getEnv("BOOTSTRAP_ADMIN_NAME", "Admin"),
+		ListenHost:       getEnv("LISTEN_HOST", "127.0.0.1"),
+		Port:             getEnv("PORT", "8090"),
+		AppEnv:           appEnv,
+		DBPath:           getEnv("DB_PATH", "./data/pqvault.db"),
+		EdgeSharedSecret: strings.TrimSpace(os.Getenv("EDGE_SHARED_SECRET")),
+		AllowSelfSignup:  parseBool(getEnv("ALLOW_SELF_SIGNUP", "false")),
+		TrustProxy:       parseBool(getEnv("TRUST_PROXY", "false")),
 	}
 
 	originsRaw := getEnv("CORS_ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173")

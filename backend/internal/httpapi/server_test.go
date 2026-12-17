@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -12,7 +13,7 @@ import (
 	"github.com/criticalstrike18/pqvault-backend/internal/store"
 )
 
-func newTestServer(t *testing.T) (*Server, func()) {
+func newTestServer(t *testing.T, edgeSecret string) (*Server, *store.Store, func()) {
 	t.Helper()
 	masterKey, err := crypto.GenerateRandomBytes(32)
 	if err != nil {
@@ -26,6 +27,7 @@ func newTestServer(t *testing.T) (*Server, func()) {
 		AppEnv:             "development",
 		MasterKey:          masterKey,
 		JWTSecret:          jwtSecret,
+		EdgeSharedSecret:   edgeSecret,
 		CORSAllowedOrigins: []string{"http://localhost:5173"},
 		AllowSelfSignup:    false,
 	}
@@ -33,10 +35,10 @@ func newTestServer(t *testing.T) (*Server, func()) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return NewServer(cfg, st), func() { _ = st.Close() }
+	return NewServer(cfg, st), st, func() { _ = st.Close() }
 }
 
-func doReq(t *testing.T, h http.Handler, method, path, bearer string, body any) *httptest.ResponseRecorder {
+func doReq(t *testing.T, h http.Handler, method, path, bearer string, body any, extraHeaders map[string]string) *httptest.ResponseRecorder {
 	t.Helper()
 	var buf bytes.Buffer
 	if body != nil {
@@ -49,47 +51,52 @@ func doReq(t *testing.T, h http.Handler, method, path, bearer string, body any) 
 	if bearer != "" {
 		req.Header.Set("Authorization", "Bearer "+bearer)
 	}
+	for k, v := range extraHeaders {
+		req.Header.Set(k, v)
+	}
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	return rec
 }
 
 func TestEndToEndVaultFlow(t *testing.T) {
-	srv, cleanup := newTestServer(t)
+	srv, st, cleanup := newTestServer(t, "")
 	defer cleanup()
 	h := srv.Handler()
 
-	// 1. Setup initial admin
-	rec := doReq(t, h, http.MethodPost, "/v1/auth/setup", "", map[string]string{
-		"email":    "owner@example.com",
-		"name":     "Owner",
-		"password": "correct-horse-battery",
-	})
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("setup status=%d body=%s", rec.Code, rec.Body.String())
-	}
-	var setupResp struct {
-		Token string `json:"token"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &setupResp); err != nil {
-		t.Fatal(err)
-	}
-
-	// Second setup must be rejected
-	rec2 := doReq(t, h, http.MethodPost, "/v1/auth/setup", "", map[string]string{
+	// 1. Public HTTP setup endpoint must NOT exist; owner is created server-side only
+	setupProbe := doReq(t, h, http.MethodPost, "/v1/auth/setup", "", map[string]string{
 		"email":    "attacker@example.com",
 		"name":     "Attacker",
 		"password": "password123",
-	})
-	if rec2.Code != http.StatusForbidden {
-		t.Fatalf("expected second setup 403, got %d", rec2.Code)
+	}, nil)
+	if setupProbe.Code != http.StatusNotFound && setupProbe.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected /v1/auth/setup to be absent, got %d", setupProbe.Code)
+	}
+
+	if _, err := st.CreateUser(context.Background(), "owner@example.com", "Owner", "correct-horse-battery", "admin"); err != nil {
+		t.Fatal(err)
+	}
+
+	loginRec := doReq(t, h, http.MethodPost, "/v1/auth/login", "", map[string]string{
+		"email":    "owner@example.com",
+		"password": "correct-horse-battery",
+	}, nil)
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("login status=%d body=%s", loginRec.Code, loginRec.Body.String())
+	}
+	var loginResp struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(loginRec.Body.Bytes(), &loginResp); err != nil {
+		t.Fatal(err)
 	}
 
 	// 2. Create project
-	projRec := doReq(t, h, http.MethodPost, "/v1/projects", setupResp.Token, map[string]string{
+	projRec := doReq(t, h, http.MethodPost, "/v1/projects", loginResp.Token, map[string]string{
 		"name": "ZodiacSutra Backend",
 		"slug": "zodiacsutra-backend",
-	})
+	}, nil)
 	if projRec.Code != http.StatusCreated {
 		t.Fatalf("create project status=%d body=%s", projRec.Code, projRec.Body.String())
 	}
@@ -102,30 +109,30 @@ func TestEndToEndVaultFlow(t *testing.T) {
 	projID := projResp.Project.ID
 
 	// 3. Upsert secret v1 & v2, then rollback to v1
-	_ = doReq(t, h, http.MethodPut, "/v1/projects/"+projID+"/secrets", setupResp.Token, map[string]string{
+	_ = doReq(t, h, http.MethodPut, "/v1/projects/"+projID+"/secrets", loginResp.Token, map[string]string{
 		"env":   "production",
 		"key":   "DATABASE_URL",
 		"value": "postgres://v1",
-	})
-	_ = doReq(t, h, http.MethodPut, "/v1/projects/"+projID+"/secrets", setupResp.Token, map[string]string{
+	}, nil)
+	_ = doReq(t, h, http.MethodPut, "/v1/projects/"+projID+"/secrets", loginResp.Token, map[string]string{
 		"env":   "production",
 		"key":   "DATABASE_URL",
 		"value": "postgres://v2",
-	})
-	rbRec := doReq(t, h, http.MethodPost, "/v1/projects/"+projID+"/secrets/DATABASE_URL/rollback", setupResp.Token, map[string]any{
+	}, nil)
+	rbRec := doReq(t, h, http.MethodPost, "/v1/projects/"+projID+"/secrets/DATABASE_URL/rollback", loginResp.Token, map[string]any{
 		"env":     "production",
 		"version": 1,
-	})
+	}, nil)
 	if rbRec.Code != http.StatusOK {
 		t.Fatalf("rollback status=%d body=%s", rbRec.Code, rbRec.Body.String())
 	}
 
 	// 4. Create scoped service token and pull via SDK endpoint
-	tokRec := doReq(t, h, http.MethodPost, "/v1/projects/"+projID+"/tokens", setupResp.Token, map[string]any{
+	tokRec := doReq(t, h, http.MethodPost, "/v1/projects/"+projID+"/tokens", loginResp.Token, map[string]any{
 		"name":   "oci-ampere-prod",
 		"env":    "production",
 		"scopes": "read",
-	})
+	}, nil)
 	if tokRec.Code != http.StatusCreated {
 		t.Fatalf("token create status=%d body=%s", tokRec.Code, tokRec.Body.String())
 	}
@@ -134,8 +141,7 @@ func TestEndToEndVaultFlow(t *testing.T) {
 	}
 	_ = json.Unmarshal(tokRec.Body.Bytes(), &tokResp)
 
-	// Allowed env: production
-	sdkOK := doReq(t, h, http.MethodGet, "/v1/sdk/secrets?env=production", tokResp.PlaintextToken, nil)
+	sdkOK := doReq(t, h, http.MethodGet, "/v1/sdk/secrets?env=production", tokResp.PlaintextToken, nil, nil)
 	if sdkOK.Code != http.StatusOK {
 		t.Fatalf("sdk pull status=%d body=%s", sdkOK.Code, sdkOK.Body.String())
 	}
@@ -147,21 +153,20 @@ func TestEndToEndVaultFlow(t *testing.T) {
 		t.Fatalf("expected rolled-back value postgres://v1, got %q", sdkData.Secrets["DATABASE_URL"])
 	}
 
-	// Disallowed env: staging
-	sdkDeny := doReq(t, h, http.MethodGet, "/v1/sdk/secrets?env=staging", tokResp.PlaintextToken, nil)
+	sdkDeny := doReq(t, h, http.MethodGet, "/v1/sdk/secrets?env=staging", tokResp.PlaintextToken, nil, nil)
 	if sdkDeny.Code != http.StatusForbidden {
 		t.Fatalf("expected staging pull 403, got %d", sdkDeny.Code)
 	}
 
 	// 5. Post-Quantum hybrid backup seal & offline open
-	kpRec := doReq(t, h, http.MethodPost, "/v1/crypto/pq-keygen", setupResp.Token, nil)
+	kpRec := doReq(t, h, http.MethodPost, "/v1/crypto/pq-keygen", loginResp.Token, nil, nil)
 	var kp crypto.HybridKeypair
 	_ = json.Unmarshal(kpRec.Body.Bytes(), &kp)
 
-	sealRec := doReq(t, h, http.MethodPost, "/v1/projects/"+projID+"/backup/pq-seal", setupResp.Token, map[string]string{
+	sealRec := doReq(t, h, http.MethodPost, "/v1/projects/"+projID+"/backup/pq-seal", loginResp.Token, map[string]string{
 		"env":        "production",
 		"public_key": kp.PublicKey,
-	})
+	}, nil)
 	if sealRec.Code != http.StatusOK {
 		t.Fatalf("pq-seal status=%d body=%s", sealRec.Code, sealRec.Body.String())
 	}
@@ -177,5 +182,33 @@ func TestEndToEndVaultFlow(t *testing.T) {
 	}
 	if !bytes.Contains(plainBackup, []byte("postgres://v1")) {
 		t.Fatalf("backup missing secret: %s", string(plainBackup))
+	}
+}
+
+func TestEdgeSecretProtection(t *testing.T) {
+	srv, st, cleanup := newTestServer(t, "edge-shared-secret-value")
+	defer cleanup()
+	h := srv.Handler()
+
+	if _, err := st.CreateUser(context.Background(), "owner@example.com", "Owner", "correct-horse-battery", "admin"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Missing X-PQVault-Edge-Secret -> 403 Forbidden before hitting login
+	blocked := doReq(t, h, http.MethodPost, "/v1/auth/login", "", map[string]string{
+		"email":    "owner@example.com",
+		"password": "correct-horse-battery",
+	}, nil)
+	if blocked.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 without edge secret, got %d", blocked.Code)
+	}
+
+	// Valid X-PQVault-Edge-Secret -> 200 OK
+	allowed := doReq(t, h, http.MethodPost, "/v1/auth/login", "", map[string]string{
+		"email":    "owner@example.com",
+		"password": "correct-horse-battery",
+	}, map[string]string{"X-PQVault-Edge-Secret": "edge-shared-secret-value"})
+	if allowed.Code != http.StatusOK {
+		t.Fatalf("expected 200 with valid edge secret, got %d", allowed.Code)
 	}
 }

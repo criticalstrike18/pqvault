@@ -304,6 +304,24 @@ func (s *Store) GetUserByID(ctx context.Context, id string) (*User, error) {
 	return &u, err
 }
 
+// UpdateUserPassword rotates a user's Argon2id password hash directly in SQLite.
+func (s *Store) UpdateUserPassword(ctx context.Context, email, newPassword string) error {
+	email = strings.ToLower(strings.TrimSpace(email))
+	hash, err := crypto.HashPassword(newPassword)
+	if err != nil {
+		return fmt.Errorf("%w: %s", ErrInvalidInput, err.Error())
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE users SET password_hash = ? WHERE email = ?`, hash, email)
+	if err != nil {
+		return err
+	}
+	aff, _ := res.RowsAffected()
+	if aff == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func normalizeSlug(raw string) string {
 	s := strings.ToLower(strings.TrimSpace(raw))
 	s = strings.ReplaceAll(s, "_", "-")

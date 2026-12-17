@@ -72,12 +72,6 @@ async function request<T>(path: string, init: RequestInit = {}, auth = true): Pr
 
 export const api = {
   health: () => request<HealthInfo>("/health", { method: "GET" }, false),
-  setup: (email: string, name: string, password: string) =>
-    request<{ token: string; user: User }>(
-      "/v1/auth/setup",
-      { method: "POST", body: JSON.stringify({ email, name, password }) },
-      false,
-    ),
   register: (email: string, name: string, password: string) =>
     request<{ token: string; user: User }>(
       "/v1/auth/register",
