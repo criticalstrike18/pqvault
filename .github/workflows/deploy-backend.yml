@@ -1,0 +1,121 @@
+name: Backend Build & Deploy
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "backend/**"
+      - ".github/workflows/deploy-backend.yml"
+  pull_request:
+    branches: ["main"]
+    paths:
+      - "backend/**"
+      - ".github/workflows/deploy-backend.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backend-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BINARY_NAME: pqvault
+  REMOTE_DIR: /opt/pqvault
+
+jobs:
+  build-test-deploy:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - name: Sparse checkout backend only
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            backend
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+
+      - name: Run go vet & tests
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+
+      - name: Build static Linux AMD64 binaries
+        run: |
+          mkdir -p dist
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "dist/${BINARY_NAME}" ./cmd/server
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "dist/${BINARY_NAME}-cli" ./cmd/pqvault
+          ls -lh dist/
+
+      - name: Deploy binary to host via SSH
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          DEPLOY_HOST: ${{ secrets.AP1_HOST }}
+          DEPLOY_USER: ${{ secrets.AP1_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.AP1_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DEPLOY_HOST}" ] || [ -z "${DEPLOY_SSH_KEY}" ]; then
+            echo "AP1_HOST or AP1_SSH_KEY secret not set; skipping deploy step."
+            exit 0
+          fi
+          SSH_USER="${DEPLOY_USER:-ubuntu}"
+
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "${DEPLOY_SSH_KEY}" | tr -d '\r' > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "${DEPLOY_HOST}" >> ~/.ssh/known_hosts 2>/dev/null || true
+
+          cat > ~/.ssh/config <<CFG
+          Host target
+            HostName ${DEPLOY_HOST}
+            User ${SSH_USER}
+            IdentityFile ~/.ssh/deploy_key
+            IdentitiesOnly yes
+            BatchMode yes
+            StrictHostKeyChecking accept-new
+            ConnectTimeout 15
+          CFG
+          chmod 600 ~/.ssh/config
+
+          ssh target "mkdir -p ${REMOTE_DIR}/bin"
+          scp "dist/${BINARY_NAME}" "target:${REMOTE_DIR}/bin/${BINARY_NAME}.new"
+
+          ssh target "bash -s" <<'EOF'
+          set -euo pipefail
+          BIN_PATH="/opt/pqvault/bin/pqvault"
+          chmod 0755 "${BIN_PATH}.new"
+          if [ -f "${BIN_PATH}" ]; then
+            cp -f "${BIN_PATH}" "${BIN_PATH}.prev"
+          fi
+          mv -f "${BIN_PATH}.new" "${BIN_PATH}"
+
+          sudo systemctl restart pqvault
+
+          ok=0
+          for i in $(seq 1 15); do
+            if curl -fsS "http://127.0.0.1:8090/health" >/dev/null 2>&1; then
+              ok=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ok" -ne 1 ]; then
+            sudo journalctl -u pqvault -n 30 --no-pager >&2 || true
+            if [ -f "${BIN_PATH}.prev" ]; then
+              mv -f "${BIN_PATH}.prev" "${BIN_PATH}"
+              sudo systemctl restart pqvault || true
+            fi
+            exit 1
+          fi
+          rm -f "${BIN_PATH}.prev"
+          curl -fsS "http://127.0.0.1:8090/health"
+          EOF
