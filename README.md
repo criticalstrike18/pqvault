@@ -87,17 +87,18 @@ pqvault restore --key "pqv-pqsec1:..." --in project-production.pqvault.json --fo
 1. Cross-compile a static binary (`CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o pqvault ./cmd/server`).
 2. Provision the host with `sudo bash backend/deploy/setup.sh` (generates 256-bit `MASTER_KEY` and `JWT_SECRET`, configures `MemoryMax=128M`, binds `127.0.0.1:8090`, and starts `cloudflared`).
 
-### Frontend on Cloudflare Workers (`*.workers.dev` + Zero Trust Access)
-The `frontend/` app includes a Cloudflare Worker proxy (`worker/index.ts`) alongside static assets (`wrangler.jsonc`), so you do **not** need a custom domain or cross-origin CORS setup:
+### Frontend on Cloudflare Workers (`*.workers.dev` + Built-in Zero-Card Edge Gate)
+The `frontend/` app includes a Cloudflare Worker proxy and built-in **HMAC Edge Gate** (`worker/index.ts`) alongside static assets (`wrangler.jsonc`), so you get Cloudflare Access-style edge isolation **for $0 with no custom domain and no Zero Trust billing setup**:
 
 1. Deploy from `frontend/` (or push to `main` with `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID` GitHub secrets):
    ```sh
    cd frontend
    pnpm deploy
    ```
-2. Set the Worker secrets pointing to your backend Tunnel + optional shared edge secret:
+2. Set the required Worker secrets (`GATE_PASSCODE` + `GATE_SIGNING_KEY` lock the entire site, assets, `/health`, and `/v1/*` behind an `HttpOnly; Secure; SameSite=Strict` HMAC cookie):
    ```sh
    pnpm exec wrangler secret put BACKEND_ORIGIN
    pnpm exec wrangler secret put EDGE_SHARED_SECRET
+   pnpm exec wrangler secret put GATE_PASSCODE
+   pnpm exec wrangler secret put GATE_SIGNING_KEY
    ```
-3. In Cloudflare Dashboard (**Workers & Pages → `pqvault-ui` → Settings → Domains & Routes**), enable **Cloudflare Access** on your `*.workers.dev` URL so only your SSO account can open the UI.
