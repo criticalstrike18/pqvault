@@ -1,0 +1,28 @@
+# OS & editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.snap
+*.pqvault.json
+
+# Data & build artifacts
+backend/data/
+backend/dist/
+backend/bin/
+*.db
+*.db-wal
+*.db-shm
+
+# Frontend dependencies & builds
+frontend/node_modules/
+frontend/dist/
+frontend/.wrangler/
+frontend/.vite/
