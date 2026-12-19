@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"runtime"
@@ -24,7 +25,27 @@ import (
 
 type ctxKey string
 
-const userCtxKey ctxKey = "pqvault_user"
+const (
+	userCtxKey    ctxKey = "pqvault_user"
+	reqMetaCtxKey ctxKey = "pqvault_req_meta"
+)
+
+type requestMeta struct {
+	actor  string
+	detail string
+}
+
+func setRequestActor(r *http.Request, actor string) {
+	if meta, ok := r.Context().Value(reqMetaCtxKey).(*requestMeta); ok {
+		meta.actor = actor
+	}
+}
+
+func setRequestDetail(r *http.Request, detail string) {
+	if meta, ok := r.Context().Value(reqMetaCtxKey).(*requestMeta); ok {
+		meta.detail = detail
+	}
+}
 
 // Server exposes the PQVault HTTP REST API.
 type Server struct {
@@ -46,9 +67,9 @@ func NewServer(cfg *config.Config, st *store.Store) *Server {
 	return s
 }
 
-// Handler returns the root HTTP handler wrapped with security headers, CORS, edge-secret verification, and body limits.
+// Handler returns the root HTTP handler wrapped with request logging, security headers, CORS, edge-secret verification, and body limits.
 func (s *Server) Handler() http.Handler {
-	return s.securityHeaders(s.corsMiddleware(s.edgeSecretMiddleware(s.maxBytesMiddleware(s.mux))))
+	return s.requestLogging(s.securityHeaders(s.corsMiddleware(s.edgeSecretMiddleware(s.maxBytesMiddleware(s.mux)))))
 }
 
 func (s *Server) registerRoutes() {
@@ -111,9 +132,10 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	user, err := s.store.CreateUser(r.Context(), req.Email, req.Name, req.Password, "user")
 	if err != nil {
-		s.writeStoreErr(w, err)
+		s.writeStoreErr(w, r, err)
 		return
 	}
+	setRequestActor(r, user.Email)
 	token, err := auth.SignSession(s.cfg.JWTSecret, user.ID, user.Email, user.Name, user.Role, 24*time.Hour)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "failed to sign session")
@@ -136,6 +158,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "invalid email or password")
 		return
 	}
+	setRequestActor(r, user.Email)
 	token, err := auth.SignSession(s.cfg.JWTSecret, user.ID, user.Email, user.Name, user.Role, 24*time.Hour)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "failed to sign session")
@@ -154,7 +177,7 @@ func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
 	projects, err := s.store.ListProjects(r.Context(), u.ID)
 	if err != nil {
-		s.writeStoreErr(w, err)
+		s.writeStoreErr(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"projects": projects})
@@ -172,7 +195,7 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 	}
 	proj, err := s.store.CreateProject(r.Context(), u.ID, req.Name, req.Slug, req.Description)
 	if err != nil {
-		s.writeStoreErr(w, err)
+		s.writeStoreErr(w, r, err)
 		return
 	}
 	s.store.RecordAudit(r.Context(), proj.ID, "user", u.Email, "project.create", proj.Slug, s.clientIP(r), "DEK wrapped with AES-256-GCM")
@@ -183,7 +206,7 @@ func (s *Server) handleDeleteProject(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
 	projectID := r.PathValue("projectID")
 	if err := s.store.DeleteProject(r.Context(), projectID, u.ID); err != nil {
-		s.writeStoreErr(w, err)
+		s.writeStoreErr(w, r, err)
 		return
 	}
 	s.store.RecordAudit(r.Context(), "", "user", u.Email, "project.delete", projectID, s.clientIP(r), "Project and secrets deleted")
@@ -199,7 +222,7 @@ func (s *Server) handleListSecrets(w http.ResponseWriter, r *http.Request) {
 	}
 	items, err := s.store.ListSecrets(r.Context(), projectID, u.ID, envSlug)
 	if err != nil {
-		s.writeStoreErr(w, err)
+		s.writeStoreErr(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"env": envSlug, "secrets": items})
@@ -222,7 +245,7 @@ func (s *Server) handleUpsertSecret(w http.ResponseWriter, r *http.Request) {
 	}
 	item, err := s.store.UpsertSecret(r.Context(), projectID, u.ID, req.Env, req.Key, req.Value, req.Comment, u.Email)
 	if err != nil {
-		s.writeStoreErr(w, err)
+		s.writeStoreErr(w, r, err)
 		return
 	}
 	s.store.RecordAudit(r.Context(), projectID, "user", u.Email, "secret.upsert", fmt.Sprintf("%s/%s", item.EnvSlug, item.KeyName), s.clientIP(r), fmt.Sprintf("version %d", item.CurrentVersion))
@@ -253,7 +276,7 @@ func (s *Server) handleBulkSecrets(w http.ResponseWriter, r *http.Request) {
 	count := 0
 	for _, entry := range req.Entries {
 		if _, err := s.store.UpsertSecret(r.Context(), projectID, u.ID, req.Env, entry.Key, entry.Value, "Bulk .env import", u.Email); err != nil {
-			s.writeStoreErr(w, err)
+			s.writeStoreErr(w, r, err)
 			return
 		}
 		count++
@@ -272,7 +295,7 @@ func (s *Server) handleSecretVersions(w http.ResponseWriter, r *http.Request) {
 	}
 	versions, err := s.store.ListSecretVersions(r.Context(), projectID, u.ID, envSlug, key)
 	if err != nil {
-		s.writeStoreErr(w, err)
+		s.writeStoreErr(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"versions": versions})
@@ -294,7 +317,7 @@ func (s *Server) handleRollbackSecret(w http.ResponseWriter, r *http.Request) {
 	}
 	item, err := s.store.RollbackSecret(r.Context(), projectID, u.ID, req.Env, key, req.Version, u.Email)
 	if err != nil {
-		s.writeStoreErr(w, err)
+		s.writeStoreErr(w, r, err)
 		return
 	}
 	s.store.RecordAudit(r.Context(), projectID, "user", u.Email, "secret.rollback", fmt.Sprintf("%s/%s", item.EnvSlug, item.KeyName), s.clientIP(r), fmt.Sprintf("rolled back to v%d -> v%d", req.Version, item.CurrentVersion))
@@ -310,7 +333,7 @@ func (s *Server) handleDeleteSecret(w http.ResponseWriter, r *http.Request) {
 		envSlug = "development"
 	}
 	if err := s.store.DeleteSecret(r.Context(), projectID, u.ID, envSlug, key); err != nil {
-		s.writeStoreErr(w, err)
+		s.writeStoreErr(w, r, err)
 		return
 	}
 	s.store.RecordAudit(r.Context(), projectID, "user", u.Email, "secret.delete", fmt.Sprintf("%s/%s", envSlug, key), s.clientIP(r), "")
@@ -322,7 +345,7 @@ func (s *Server) handleListTokens(w http.ResponseWriter, r *http.Request) {
 	projectID := r.PathValue("projectID")
 	tokens, err := s.store.ListServiceTokens(r.Context(), projectID, u.ID)
 	if err != nil {
-		s.writeStoreErr(w, err)
+		s.writeStoreErr(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"tokens": tokens})
@@ -345,7 +368,7 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 	}
 	rawToken, tokMeta, err := s.store.CreateServiceToken(r.Context(), projectID, u.ID, req.Env, req.Name, req.Scopes, req.TTLDays, u.Email)
 	if err != nil {
-		s.writeStoreErr(w, err)
+		s.writeStoreErr(w, r, err)
 		return
 	}
 	s.store.RecordAudit(r.Context(), projectID, "user", u.Email, "token.create", tokMeta.Name, s.clientIP(r), fmt.Sprintf("env=%s prefix=%s", tokMeta.EnvSlug, tokMeta.TokenPrefix))
@@ -357,7 +380,7 @@ func (s *Server) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
 	projectID := r.PathValue("projectID")
 	tokenID := r.PathValue("tokenID")
 	if err := s.store.RevokeServiceToken(r.Context(), projectID, u.ID, tokenID); err != nil {
-		s.writeStoreErr(w, err)
+		s.writeStoreErr(w, r, err)
 		return
 	}
 	s.store.RecordAudit(r.Context(), projectID, "user", u.Email, "token.revoke", tokenID, s.clientIP(r), "")
@@ -370,7 +393,7 @@ func (s *Server) handleProjectAudit(w http.ResponseWriter, r *http.Request) {
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	logs, err := s.store.ListAuditLogs(r.Context(), u.ID, projectID, limit)
 	if err != nil {
-		s.writeStoreErr(w, err)
+		s.writeStoreErr(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"audit_logs": logs})
@@ -381,7 +404,7 @@ func (s *Server) handleGlobalAudit(w http.ResponseWriter, r *http.Request) {
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	logs, err := s.store.ListAuditLogs(r.Context(), u.ID, "", limit)
 	if err != nil {
-		s.writeStoreErr(w, err)
+		s.writeStoreErr(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"audit_logs": logs})
@@ -405,7 +428,7 @@ func (s *Server) handleCloudflareSync(w http.ResponseWriter, r *http.Request) {
 
 	items, err := s.store.ListSecrets(r.Context(), projectID, u.ID, req.Env)
 	if err != nil {
-		s.writeStoreErr(w, err)
+		s.writeStoreErr(w, r, err)
 		return
 	}
 	secretMap := make(map[string]string, len(items))
@@ -448,7 +471,7 @@ func (s *Server) handlePQSealBackup(w http.ResponseWriter, r *http.Request) {
 	}
 	items, err := s.store.ListSecrets(r.Context(), projectID, u.ID, req.Env)
 	if err != nil {
-		s.writeStoreErr(w, err)
+		s.writeStoreErr(w, r, err)
 		return
 	}
 	secretMap := make(map[string]string, len(items))
@@ -500,13 +523,14 @@ func (s *Server) handleSDKSecrets(w http.ResponseWriter, r *http.Request) {
 
 	tok, proj, err := s.store.ResolveServiceToken(r.Context(), rawToken, envSlug, "read")
 	if err != nil {
-		s.writeStoreErr(w, err)
+		s.writeStoreErr(w, r, err)
 		return
 	}
+	setRequestActor(r, "token:"+tok.Name)
 
 	items, err := s.store.ListSecrets(r.Context(), proj.ID, proj.CreatedBy, envSlug)
 	if err != nil {
-		s.writeStoreErr(w, err)
+		s.writeStoreErr(w, r, err)
 		return
 	}
 
@@ -540,6 +564,7 @@ func (s *Server) requireUser(next http.HandlerFunc) http.HandlerFunc {
 			writeErr(w, http.StatusUnauthorized, "session user not found")
 			return
 		}
+		setRequestActor(r, user.Email)
 		ctx := context.WithValue(r.Context(), userCtxKey, user)
 		next(w, r.WithContext(ctx))
 	}
@@ -558,7 +583,7 @@ func bearerToken(r *http.Request) string {
 	return ""
 }
 
-func (s *Server) writeStoreErr(w http.ResponseWriter, err error) {
+func (s *Server) writeStoreErr(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		writeErr(w, http.StatusNotFound, "resource not found")
@@ -571,6 +596,7 @@ func (s *Server) writeStoreErr(w http.ResponseWriter, err error) {
 	case errors.Is(err, store.ErrInvalidInput):
 		writeErr(w, http.StatusBadRequest, err.Error())
 	default:
+		setRequestDetail(r, "internal error: "+err.Error())
 		writeErr(w, http.StatusInternalServerError, "internal server error")
 	}
 }
@@ -579,10 +605,12 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
+		setRequestDetail(r, "invalid JSON payload: "+err.Error())
 		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
 		return false
 	}
 	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		setRequestDetail(r, "unexpected trailing JSON data")
 		writeErr(w, http.StatusBadRequest, "unexpected trailing JSON data")
 		return false
 	}
@@ -597,6 +625,73 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 
 func writeErr(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+type responseRecorder struct {
+	http.ResponseWriter
+	status int
+	bytes  int
+	body   []byte
+}
+
+func (rr *responseRecorder) WriteHeader(status int) {
+	if rr.status == 0 {
+		rr.status = status
+	}
+	rr.ResponseWriter.WriteHeader(status)
+}
+
+func (rr *responseRecorder) Write(p []byte) (int, error) {
+	if rr.status == 0 {
+		rr.status = http.StatusOK
+	}
+	if rr.status >= 400 && len(rr.body) < 512 {
+		remaining := 512 - len(rr.body)
+		if len(p) <= remaining {
+			rr.body = append(rr.body, p...)
+		} else {
+			rr.body = append(rr.body, p[:remaining]...)
+		}
+	}
+	n, err := rr.ResponseWriter.Write(p)
+	rr.bytes += n
+	return n, err
+}
+
+func (rr *responseRecorder) Unwrap() http.ResponseWriter {
+	return rr.ResponseWriter
+}
+
+// requestLogging emits one structured line per HTTP request with method, path, status, duration, actor, and failure reason.
+func (s *Server) requestLogging(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		meta := &requestMeta{}
+		rec := &responseRecorder{ResponseWriter: w}
+
+		ctx := context.WithValue(r.Context(), reqMetaCtxKey, meta)
+		next.ServeHTTP(rec, r.WithContext(ctx))
+
+		status := rec.status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		reason := meta.detail
+		if reason == "" && status >= 400 {
+			var payload struct {
+				Error string `json:"error"`
+			}
+			if json.Unmarshal(rec.body, &payload) == nil {
+				reason = payload.Error
+			}
+		}
+		reason = strings.Join(strings.Fields(reason), " ")
+
+		log.Printf(
+			"http_request method=%s path=%s status=%d duration_ms=%d bytes=%d ip=%s actor=%q error=%q",
+			r.Method, r.URL.Path, status, time.Since(start).Milliseconds(), rec.bytes, s.clientIP(r), meta.actor, reason,
+		)
+	})
 }
 
 func (s *Server) securityHeaders(next http.Handler) http.Handler {

@@ -16,11 +16,11 @@ import (
 )
 
 var (
-	ErrNotFound      = errors.New("not found")
-	ErrForbidden     = errors.New("forbidden")
-	ErrConflict      = errors.New("already exists")
-	ErrInvalidInput  = errors.New("invalid input")
-	ErrTokenInvalid  = errors.New("invalid or expired token")
+	ErrNotFound     = errors.New("not found")
+	ErrForbidden    = errors.New("forbidden")
+	ErrConflict     = errors.New("already exists")
+	ErrInvalidInput = errors.New("invalid input")
+	ErrTokenInvalid = errors.New("invalid or expired token")
 
 	slugRegex      = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,48}$`)
 	envRegex       = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,30}$`)
@@ -442,14 +442,24 @@ func (s *Store) ListProjects(ctx context.Context, userID string) ([]Project, err
 		if err := rows.Scan(&p.ID, &p.Slug, &p.Name, &p.Description, &p.CreatedBy, &p.CreatedAt, &p.SecretCount); err != nil {
 			return nil, err
 		}
-		envs, err := s.listEnvironments(ctx, p.ID)
+		projects = append(projects, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// Close the outer cursor before issuing per-project environment queries:
+	// the pool is capped at 1 connection, so nesting queries would deadlock.
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	for i := range projects {
+		envs, err := s.listEnvironments(ctx, projects[i].ID)
 		if err != nil {
 			return nil, err
 		}
-		p.Environments = envs
-		projects = append(projects, p)
+		projects[i].Environments = envs
 	}
-	return projects, rows.Err()
+	return projects, nil
 }
 
 func (s *Store) listEnvironments(ctx context.Context, projectID string) ([]Environment, error) {

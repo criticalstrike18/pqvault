@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/criticalstrike18/pqvault-backend/internal/config"
 	"github.com/criticalstrike18/pqvault-backend/internal/crypto"
@@ -107,6 +108,34 @@ func TestEndToEndVaultFlow(t *testing.T) {
 	}
 	_ = json.Unmarshal(projRec.Body.Bytes(), &projResp)
 	projID := projResp.Project.ID
+
+	// 2b. Listing projects after creation must not deadlock and must include environments.
+	listCtx, listCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer listCancel()
+	listReq := httptest.NewRequest(http.MethodGet, "/v1/projects", nil).WithContext(listCtx)
+	listReq.Header.Set("Authorization", "Bearer "+loginResp.Token)
+	listRec := httptest.NewRecorder()
+	h.ServeHTTP(listRec, listReq)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("list projects status=%d body=%s", listRec.Code, listRec.Body.String())
+	}
+	var listResp struct {
+		Projects []struct {
+			ID           string `json:"id"`
+			Environments []struct {
+				Slug string `json:"slug"`
+			} `json:"environments"`
+		} `json:"projects"`
+	}
+	if err := json.Unmarshal(listRec.Body.Bytes(), &listResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(listResp.Projects) != 1 || listResp.Projects[0].ID != projID {
+		t.Fatalf("expected created project in list, got %+v", listResp.Projects)
+	}
+	if len(listResp.Projects[0].Environments) != 3 {
+		t.Fatalf("expected 3 default environments, got %d", len(listResp.Projects[0].Environments))
+	}
 
 	// 3. Upsert secret v1 & v2, then rollback to v1
 	_ = doReq(t, h, http.MethodPut, "/v1/projects/"+projID+"/secrets", loginResp.Token, map[string]string{
