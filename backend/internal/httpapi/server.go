@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -49,22 +50,33 @@ func setRequestDetail(r *http.Request, detail string) {
 
 // Server exposes the PQVault HTTP REST API.
 type Server struct {
-	cfg     *config.Config
-	store   *store.Store
-	mux     *http.ServeMux
-	limiter *rateLimiter
+	cfg        *config.Config
+	store      *store.Store
+	mux        *http.ServeMux
+	limiter    *rateLimiter
+	sdkLimiter *rateLimiter
+	cfAPIBase  string
+	ghAPIBase  string
+	connLocks  sync.Map
+	syncWG     sync.WaitGroup
 }
 
 // NewServer wires routes and security middleware.
 func NewServer(cfg *config.Config, st *store.Store) *Server {
 	s := &Server{
-		cfg:     cfg,
-		store:   st,
-		mux:     http.NewServeMux(),
-		limiter: newRateLimiter(20, time.Minute),
+		cfg:        cfg,
+		store:      st,
+		mux:        http.NewServeMux(),
+		limiter:    newRateLimiter(20, time.Minute),
+		sdkLimiter: newRateLimiter(60, time.Minute),
 	}
 	s.registerRoutes()
 	return s
+}
+
+// WaitSync blocks until all currently queued background auto-syncs finish.
+func (s *Server) WaitSync() {
+	s.syncWG.Wait()
 }
 
 // Handler returns the root HTTP handler wrapped with request logging, security headers, CORS, edge-secret verification, and body limits.
@@ -92,7 +104,16 @@ func (s *Server) registerRoutes() {
 
 	s.mux.HandleFunc("GET /v1/projects/{projectID}/tokens", s.requireUser(s.handleListTokens))
 	s.mux.HandleFunc("POST /v1/projects/{projectID}/tokens", s.requireUser(s.handleCreateToken))
+	s.mux.HandleFunc("POST /v1/projects/{projectID}/tokens/{tokenID}/rotate", s.requireUser(s.handleRotateToken))
 	s.mux.HandleFunc("DELETE /v1/projects/{projectID}/tokens/{tokenID}", s.requireUser(s.handleRevokeToken))
+
+	s.mux.HandleFunc("POST /v1/projects/{projectID}/download-links", s.requireUser(s.handleCreateDownloadLink))
+
+	s.mux.HandleFunc("GET /v1/projects/{projectID}/connections", s.requireUser(s.handleListConnections))
+	s.mux.HandleFunc("POST /v1/projects/{projectID}/connections", s.requireUser(s.handleCreateConnection))
+	s.mux.HandleFunc("PUT /v1/projects/{projectID}/connections/{connID}", s.requireUser(s.handleUpdateConnection))
+	s.mux.HandleFunc("DELETE /v1/projects/{projectID}/connections/{connID}", s.requireUser(s.handleDeleteConnection))
+	s.mux.HandleFunc("POST /v1/projects/{projectID}/connections/{connID}/sync", s.requireUser(s.handleSyncConnection))
 
 	s.mux.HandleFunc("GET /v1/projects/{projectID}/audit", s.requireUser(s.handleProjectAudit))
 	s.mux.HandleFunc("GET /v1/audit", s.requireUser(s.handleGlobalAudit))
@@ -101,8 +122,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /v1/projects/{projectID}/backup/pq-seal", s.requireUser(s.handlePQSealBackup))
 	s.mux.HandleFunc("POST /v1/crypto/pq-keygen", s.requireUser(s.handlePQKeygen))
 
-	// Machine / CLI SDK endpoint using scoped bearer token (pqv_...)
-	s.mux.HandleFunc("GET /v1/sdk/secrets", s.handleSDKSecrets)
+	// Machine / CLI SDK endpoints (rate-limited, header-authenticated or atomic one-time link)
+	s.mux.HandleFunc("GET /v1/sdk/secrets", s.withSDKRateLimit(s.handleSDKSecrets))
+	s.mux.HandleFunc("GET /v1/sdk/download/{token}", s.withSDKRateLimit(s.handleSDKDownload))
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
@@ -249,6 +271,7 @@ func (s *Server) handleUpsertSecret(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.store.RecordAudit(r.Context(), projectID, "user", u.Email, "secret.upsert", fmt.Sprintf("%s/%s", item.EnvSlug, item.KeyName), s.clientIP(r), fmt.Sprintf("version %d", item.CurrentVersion))
+	s.triggerAutoSync(projectID, item.EnvSlug, u.Email)
 	writeJSON(w, http.StatusOK, map[string]any{"secret": item})
 }
 
@@ -282,6 +305,7 @@ func (s *Server) handleBulkSecrets(w http.ResponseWriter, r *http.Request) {
 		count++
 	}
 	s.store.RecordAudit(r.Context(), projectID, "user", u.Email, "secret.bulk_import", req.Env, s.clientIP(r), fmt.Sprintf("%d keys imported", count))
+	s.triggerAutoSync(projectID, req.Env, u.Email)
 	writeJSON(w, http.StatusOK, map[string]any{"imported": count})
 }
 
@@ -321,6 +345,7 @@ func (s *Server) handleRollbackSecret(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.store.RecordAudit(r.Context(), projectID, "user", u.Email, "secret.rollback", fmt.Sprintf("%s/%s", item.EnvSlug, item.KeyName), s.clientIP(r), fmt.Sprintf("rolled back to v%d -> v%d", req.Version, item.CurrentVersion))
+	s.triggerAutoSync(projectID, item.EnvSlug, u.Email)
 	writeJSON(w, http.StatusOK, map[string]any{"secret": item})
 }
 
@@ -337,6 +362,7 @@ func (s *Server) handleDeleteSecret(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.store.RecordAudit(r.Context(), projectID, "user", u.Email, "secret.delete", fmt.Sprintf("%s/%s", envSlug, key), s.clientIP(r), "")
+	s.triggerAutoSync(projectID, envSlug, u.Email)
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
 }
 
@@ -355,10 +381,11 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
 	projectID := r.PathValue("projectID")
 	var req struct {
-		Name    string `json:"name"`
-		Env     string `json:"env"`
-		Scopes  string `json:"scopes"`
-		TTLDays int    `json:"ttl_days"`
+		Name       string `json:"name"`
+		Env        string `json:"env"`
+		Scopes     string `json:"scopes"`
+		AllowedIPs string `json:"allowed_ips"`
+		TTLDays    int    `json:"ttl_days"`
 	}
 	if !decodeJSON(w, r, &req) {
 		return
@@ -366,13 +393,51 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 	if req.Env == "" {
 		req.Env = "production"
 	}
-	rawToken, tokMeta, err := s.store.CreateServiceToken(r.Context(), projectID, u.ID, req.Env, req.Name, req.Scopes, req.TTLDays, u.Email)
+	rawToken, tokMeta, err := s.store.CreateServiceToken(r.Context(), projectID, u.ID, req.Env, req.Name, req.Scopes, req.AllowedIPs, req.TTLDays, u.Email)
 	if err != nil {
 		s.writeStoreErr(w, r, err)
 		return
 	}
-	s.store.RecordAudit(r.Context(), projectID, "user", u.Email, "token.create", tokMeta.Name, s.clientIP(r), fmt.Sprintf("env=%s prefix=%s", tokMeta.EnvSlug, tokMeta.TokenPrefix))
+	details := fmt.Sprintf("env=%s prefix=%s", tokMeta.EnvSlug, tokMeta.TokenPrefix)
+	if tokMeta.AllowedIPs != "" {
+		details += " allowed_ips=" + tokMeta.AllowedIPs
+	}
+	s.store.RecordAudit(r.Context(), projectID, "user", u.Email, "token.create", tokMeta.Name, s.clientIP(r), details)
 	writeJSON(w, http.StatusCreated, map[string]any{"plaintext_token": rawToken, "token": tokMeta})
+}
+
+func (s *Server) handleRotateToken(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	projectID := r.PathValue("projectID")
+	tokenID := r.PathValue("tokenID")
+	var req struct {
+		GraceHours int `json:"grace_hours"`
+	}
+	if r.Body != nil {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			setRequestDetail(r, "read body: "+err.Error())
+			writeErr(w, http.StatusBadRequest, "failed to read request body")
+			return
+		}
+		if len(strings.TrimSpace(string(raw))) > 0 {
+			r.Body = io.NopCloser(strings.NewReader(string(raw)))
+			if !decodeJSON(w, r, &req) {
+				return
+			}
+		}
+	}
+	rawToken, newTok, oldTok, err := s.store.RotateServiceToken(r.Context(), projectID, u.ID, tokenID, req.GraceHours, u.Email)
+	if err != nil {
+		s.writeStoreErr(w, r, err)
+		return
+	}
+	s.store.RecordAudit(r.Context(), projectID, "user", u.Email, "token.rotate", newTok.Name, s.clientIP(r), fmt.Sprintf("old=%s new=%s grace_hours=%d", oldTok.TokenPrefix, newTok.TokenPrefix, req.GraceHours))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"plaintext_token": rawToken,
+		"token":           newTok,
+		"previous_token":  oldTok,
+	})
 }
 
 func (s *Server) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
@@ -387,11 +452,302 @@ func (s *Server) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"revoked": true})
 }
 
+func (s *Server) handleCreateDownloadLink(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	projectID := r.PathValue("projectID")
+	var req struct {
+		Env        string `json:"env"`
+		Format     string `json:"format"`
+		TTLMinutes int    `json:"ttl_minutes"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if req.Env == "" {
+		req.Env = "development"
+	}
+	rawToken, dl, err := s.store.CreateDownloadLink(r.Context(), projectID, u.ID, req.Env, req.Format, req.TTLMinutes, u.Email)
+	if err != nil {
+		s.writeStoreErr(w, r, err)
+		return
+	}
+	s.store.RecordAudit(r.Context(), projectID, "user", u.Email, "download_link.create", dl.EnvSlug, s.clientIP(r), fmt.Sprintf("format=%s expires=%s", dl.Format, dl.ExpiresAt))
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"token":         rawToken,
+		"download_path": "/v1/sdk/download/" + rawToken,
+		"link":          dl,
+	})
+}
+
+func (s *Server) handleListConnections(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	projectID := r.PathValue("projectID")
+	conns, err := s.store.ListConnections(r.Context(), projectID, u.ID)
+	if err != nil {
+		s.writeStoreErr(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"connections": conns})
+}
+
+func validateConnectionConfig(provider string, cfg store.ConnectionConfig) (store.ConnectionConfig, error) {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "cloudflare_worker":
+		cfg.AccountID = strings.TrimSpace(cfg.AccountID)
+		cfg.ScriptName = strings.TrimSpace(cfg.ScriptName)
+		cfg.ProjectName = ""
+		cfg.PagesEnv = ""
+		cfg.Repo = ""
+		if err := syncer.ValidateCloudflareAccountID(cfg.AccountID); err != nil {
+			return cfg, fmt.Errorf("%w: %s", store.ErrInvalidInput, err.Error())
+		}
+		if err := syncer.ValidateCloudflareScriptName(cfg.ScriptName); err != nil {
+			return cfg, fmt.Errorf("%w: %s", store.ErrInvalidInput, err.Error())
+		}
+		return cfg, nil
+	case "cloudflare_pages":
+		cfg.AccountID = strings.TrimSpace(cfg.AccountID)
+		cfg.ProjectName = strings.TrimSpace(cfg.ProjectName)
+		cfg.PagesEnv = strings.ToLower(strings.TrimSpace(cfg.PagesEnv))
+		if cfg.PagesEnv == "" {
+			cfg.PagesEnv = "production"
+		}
+		cfg.ScriptName = ""
+		cfg.Repo = ""
+		if err := syncer.ValidateCloudflareAccountID(cfg.AccountID); err != nil {
+			return cfg, fmt.Errorf("%w: %s", store.ErrInvalidInput, err.Error())
+		}
+		if err := syncer.ValidateCloudflarePagesProject(cfg.ProjectName); err != nil {
+			return cfg, fmt.Errorf("%w: %s", store.ErrInvalidInput, err.Error())
+		}
+		if cfg.PagesEnv != "production" && cfg.PagesEnv != "preview" {
+			return cfg, fmt.Errorf("%w: pages_env must be 'production' or 'preview'", store.ErrInvalidInput)
+		}
+		return cfg, nil
+	case "github_actions":
+		cfg.Repo = strings.TrimSpace(cfg.Repo)
+		cfg.AccountID = ""
+		cfg.ScriptName = ""
+		cfg.ProjectName = ""
+		cfg.PagesEnv = ""
+		if err := syncer.ValidateGitHubRepo(cfg.Repo); err != nil {
+			return cfg, fmt.Errorf("%w: %s", store.ErrInvalidInput, err.Error())
+		}
+		return cfg, nil
+	default:
+		return cfg, fmt.Errorf("%w: unsupported provider %q", store.ErrInvalidInput, provider)
+	}
+}
+
+func (s *Server) handleCreateConnection(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	projectID := r.PathValue("projectID")
+	var req struct {
+		Name     string                 `json:"name"`
+		Env      string                 `json:"env"`
+		Provider string                 `json:"provider"`
+		Config   store.ConnectionConfig `json:"config"`
+		APIToken string                 `json:"api_token"`
+		AutoSync *bool                  `json:"auto_sync"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if req.Env == "" {
+		req.Env = "production"
+	}
+	cleanCfg, err := validateConnectionConfig(req.Provider, req.Config)
+	if err != nil {
+		s.writeStoreErr(w, r, err)
+		return
+	}
+	autoSync := true
+	if req.AutoSync != nil {
+		autoSync = *req.AutoSync
+	}
+	conn, err := s.store.CreateConnection(
+		r.Context(), projectID, u.ID, req.Env, req.Name, req.Provider,
+		cleanCfg, store.ConnectionCredentials{APIToken: req.APIToken}, autoSync, u.Email,
+	)
+	if err != nil {
+		s.writeStoreErr(w, r, err)
+		return
+	}
+	s.store.RecordAudit(r.Context(), projectID, "user", u.Email, "conn.create", conn.Name, s.clientIP(r), fmt.Sprintf("provider=%s env=%s auto_sync=%v", conn.Provider, conn.EnvSlug, conn.AutoSync))
+	writeJSON(w, http.StatusCreated, map[string]any{"connection": conn})
+}
+
+func (s *Server) handleUpdateConnection(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	projectID := r.PathValue("projectID")
+	connID := r.PathValue("connID")
+	existing, _, err := s.store.GetConnectionWithCreds(r.Context(), projectID, u.ID, connID)
+	if err != nil {
+		s.writeStoreErr(w, r, err)
+		return
+	}
+	var req struct {
+		Name     string                 `json:"name"`
+		Env      string                 `json:"env"`
+		Config   store.ConnectionConfig `json:"config"`
+		APIToken string                 `json:"api_token"`
+		AutoSync *bool                  `json:"auto_sync"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if req.Env == "" {
+		req.Env = existing.EnvSlug
+	}
+	if strings.TrimSpace(req.Name) == "" {
+		req.Name = existing.Name
+	}
+	cleanCfg, err := validateConnectionConfig(existing.Provider, req.Config)
+	if err != nil {
+		s.writeStoreErr(w, r, err)
+		return
+	}
+	autoSync := existing.AutoSync
+	if req.AutoSync != nil {
+		autoSync = *req.AutoSync
+	}
+	updated, err := s.store.UpdateConnection(r.Context(), projectID, u.ID, connID, req.Name, req.Env, cleanCfg, req.APIToken, autoSync)
+	if err != nil {
+		s.writeStoreErr(w, r, err)
+		return
+	}
+	s.store.RecordAudit(r.Context(), projectID, "user", u.Email, "conn.update", updated.Name, s.clientIP(r), fmt.Sprintf("provider=%s env=%s auto_sync=%v token_rotated=%v", updated.Provider, updated.EnvSlug, updated.AutoSync, strings.TrimSpace(req.APIToken) != ""))
+	writeJSON(w, http.StatusOK, map[string]any{"connection": updated})
+}
+
+func (s *Server) handleDeleteConnection(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	projectID := r.PathValue("projectID")
+	connID := r.PathValue("connID")
+	if err := s.store.DeleteConnection(r.Context(), projectID, u.ID, connID); err != nil {
+		s.writeStoreErr(w, r, err)
+		return
+	}
+	s.store.RecordAudit(r.Context(), projectID, "user", u.Email, "conn.delete", connID, s.clientIP(r), "")
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
+}
+
+func (s *Server) handleSyncConnection(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	projectID := r.PathValue("projectID")
+	connID := r.PathValue("connID")
+	conn, ownerID, err := s.store.GetConnectionWithCreds(r.Context(), projectID, u.ID, connID)
+	if err != nil {
+		s.writeStoreErr(w, r, err)
+		return
+	}
+	res, err := s.execConnectionSync(r.Context(), conn, ownerID, "user", u.Email, s.clientIP(r))
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	refreshed, _, rerr := s.store.GetConnectionWithCreds(r.Context(), projectID, u.ID, connID)
+	if rerr != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"synced": res.Synced, "deleted": res.Deleted})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"synced":     res.Synced,
+		"deleted":    res.Deleted,
+		"connection": refreshed.Connection,
+	})
+}
+
+func (s *Server) connectionMutex(connID string) *sync.Mutex {
+	mu, _ := s.connLocks.LoadOrStore(connID, &sync.Mutex{})
+	return mu.(*sync.Mutex)
+}
+
+func (s *Server) triggerAutoSync(projectID, envSlug, actorLabel string) {
+	s.syncWG.Add(1)
+	go func() {
+		defer s.syncWG.Done()
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+
+		conns, ownerID, err := s.store.ListAutoSyncConnections(ctx, projectID, envSlug)
+		if err != nil || len(conns) == 0 {
+			return
+		}
+		for i := range conns {
+			_, _ = s.execConnectionSync(ctx, &conns[i], ownerID, "auto-sync", actorLabel, "internal")
+		}
+	}()
+}
+
+func (s *Server) execConnectionSync(ctx context.Context, conn *store.ConnectionWithCreds, ownerID, actorType, actorLabel, clientIP string) (syncer.Result, error) {
+	mu := s.connectionMutex(conn.ID)
+	mu.Lock()
+	defer mu.Unlock()
+
+	items, err := s.store.ListSecrets(ctx, conn.ProjectID, ownerID, conn.EnvSlug)
+	if err != nil {
+		msg := syncer.RedactToken(err.Error(), conn.Credentials.APIToken)
+		s.store.RecordConnectionSyncResult(ctx, conn.ID, 0, nil, msg)
+		s.store.RecordAudit(ctx, conn.ProjectID, actorType, actorLabel, "conn.sync_failed", conn.Name, clientIP, msg)
+		return syncer.Result{}, errors.New(msg)
+	}
+
+	secretMap := make(map[string]string, len(items))
+	currentKeys := make([]string, 0, len(items))
+	for _, item := range items {
+		secretMap[item.KeyName] = item.Value
+		currentKeys = append(currentKeys, item.KeyName)
+	}
+	sort.Strings(currentKeys)
+
+	var deleteKeys []string
+	if conn.Config.DeleteRemoved {
+		for _, prev := range conn.LastSyncedKeys {
+			if _, ok := secretMap[prev]; !ok {
+				deleteKeys = append(deleteKeys, prev)
+			}
+		}
+	}
+
+	var res syncer.Result
+	switch conn.Provider {
+	case "cloudflare_worker":
+		res, err = syncer.SyncCloudflareWorkerSecrets(
+			ctx, s.cfAPIBase, conn.Config.AccountID, conn.Config.ScriptName, conn.Credentials.APIToken, secretMap, deleteKeys,
+		)
+	case "cloudflare_pages":
+		res, err = syncer.SyncCloudflarePagesSecrets(
+			ctx, s.cfAPIBase, conn.Config.AccountID, conn.Config.ProjectName, conn.Config.PagesEnv, conn.Credentials.APIToken, secretMap, deleteKeys,
+		)
+	case "github_actions":
+		res, err = syncer.SyncGitHubActionsSecrets(
+			ctx, s.ghAPIBase, conn.Config.Repo, conn.Credentials.APIToken, secretMap, deleteKeys,
+		)
+	default:
+		err = fmt.Errorf("unsupported provider %q", conn.Provider)
+	}
+	if err != nil {
+		msg := syncer.RedactToken(err.Error(), conn.Credentials.APIToken)
+		s.store.RecordConnectionSyncResult(ctx, conn.ID, 0, nil, msg)
+		s.store.RecordAudit(ctx, conn.ProjectID, actorType, actorLabel, "conn.sync_failed", conn.Name, clientIP, msg)
+		return res, errors.New(msg)
+	}
+
+	s.store.RecordConnectionSyncResult(ctx, conn.ID, res.Synced, currentKeys, "")
+	s.store.RecordAudit(
+		ctx, conn.ProjectID, actorType, actorLabel, "conn.sync", conn.Name, clientIP,
+		fmt.Sprintf("provider=%s env=%s synced=%d deleted=%d", conn.Provider, conn.EnvSlug, res.Synced, res.Deleted),
+	)
+	return res, nil
+}
+
 func (s *Server) handleProjectAudit(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
 	projectID := r.PathValue("projectID")
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	logs, err := s.store.ListAuditLogs(r.Context(), u.ID, projectID, limit)
+	actionPrefix := r.URL.Query().Get("action")
+	logs, err := s.store.ListAuditLogs(r.Context(), u.ID, projectID, actionPrefix, limit)
 	if err != nil {
 		s.writeStoreErr(w, r, err)
 		return
@@ -402,7 +758,8 @@ func (s *Server) handleProjectAudit(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleGlobalAudit(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	logs, err := s.store.ListAuditLogs(r.Context(), u.ID, "", limit)
+	actionPrefix := r.URL.Query().Get("action")
+	logs, err := s.store.ListAuditLogs(r.Context(), u.ID, "", actionPrefix, limit)
 	if err != nil {
 		s.writeStoreErr(w, r, err)
 		return
@@ -520,9 +877,19 @@ func (s *Server) handleSDKSecrets(w http.ResponseWriter, r *http.Request) {
 	if envSlug == "" {
 		envSlug = "production"
 	}
+	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
+	if format != "" && format != "json" && format != "dotenv" {
+		writeErr(w, http.StatusBadRequest, "format must be 'json' or 'dotenv'")
+		return
+	}
 
-	tok, proj, err := s.store.ResolveServiceToken(r.Context(), rawToken, envSlug, "read")
+	ip := s.clientIP(r)
+	tok, proj, err := s.store.ResolveServiceToken(r.Context(), rawToken, envSlug, "read", ip)
 	if err != nil {
+		if tok != nil {
+			setRequestActor(r, "token:"+tok.Name)
+			s.store.RecordAudit(r.Context(), tok.ProjectID, "token", tok.Name, "sdk.pull_denied", envSlug, ip, err.Error())
+		}
 		s.writeStoreErr(w, r, err)
 		return
 	}
@@ -539,12 +906,78 @@ func (s *Server) handleSDKSecrets(w http.ResponseWriter, r *http.Request) {
 		secretMap[item.KeyName] = item.Value
 	}
 
-	s.store.RecordAudit(r.Context(), proj.ID, "token", tok.Name, "sdk.pull", envSlug, s.clientIP(r), fmt.Sprintf("fetched %d secrets", len(secretMap)))
+	s.store.RecordAudit(r.Context(), proj.ID, "token", tok.Name, "sdk.pull", envSlug, ip, fmt.Sprintf("fetched %d secrets format=%s", len(secretMap), defaultString(format, "json")))
+	if format == "dotenv" {
+		writeDotenv(w, secretMap, "")
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"project": proj.Slug,
 		"env":     envSlug,
 		"secrets": secretMap,
 	})
+}
+
+func (s *Server) handleSDKDownload(w http.ResponseWriter, r *http.Request) {
+	rawToken := r.PathValue("token")
+	ip := s.clientIP(r)
+	dl, proj, err := s.store.ClaimDownloadLink(r.Context(), rawToken)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "download link is invalid, expired, or already used")
+		return
+	}
+	setRequestActor(r, "download-link:"+dl.ID[:8])
+
+	items, err := s.store.ListSecrets(r.Context(), proj.ID, proj.CreatedBy, dl.EnvSlug)
+	if err != nil {
+		s.writeStoreErr(w, r, err)
+		return
+	}
+	secretMap := make(map[string]string, len(items))
+	for _, item := range items {
+		secretMap[item.KeyName] = item.Value
+	}
+
+	s.store.RecordAudit(r.Context(), proj.ID, "download-link", dl.ID[:8], "download_link.redeem", dl.EnvSlug, ip, fmt.Sprintf("downloaded %d secrets format=%s", len(secretMap), dl.Format))
+	if dl.Format == "json" {
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s-%s.json"`, proj.Slug, dl.EnvSlug))
+		writeJSON(w, http.StatusOK, map[string]any{
+			"project": proj.Slug,
+			"env":     dl.EnvSlug,
+			"secrets": secretMap,
+		})
+		return
+	}
+	writeDotenv(w, secretMap, fmt.Sprintf("%s-%s.env", proj.Slug, dl.EnvSlug))
+}
+
+func formatDotenv(m map[string]string) string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	for _, k := range keys {
+		b.WriteString(fmt.Sprintf("%s=%q\n", k, m[k]))
+	}
+	return b.String()
+}
+
+func writeDotenv(w http.ResponseWriter, m map[string]string, filename string) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	if filename != "" {
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, formatDotenv(m))
+}
+
+func defaultString(val, fallback string) string {
+	if val == "" {
+		return fallback
+	}
+	return val
 }
 
 func (s *Server) requireUser(next http.HandlerFunc) http.HandlerFunc {
@@ -687,9 +1120,13 @@ func (s *Server) requestLogging(next http.Handler) http.Handler {
 		}
 		reason = strings.Join(strings.Fields(reason), " ")
 
+		logPath := r.URL.Path
+		if strings.HasPrefix(logPath, "/v1/sdk/download/") {
+			logPath = "/v1/sdk/download/[redacted]"
+		}
 		log.Printf(
 			"http_request method=%s path=%s status=%d duration_ms=%d bytes=%d ip=%s actor=%q error=%q",
-			r.Method, r.URL.Path, status, time.Since(start).Milliseconds(), rec.bytes, s.clientIP(r), meta.actor, reason,
+			r.Method, logPath, status, time.Since(start).Milliseconds(), rec.bytes, s.clientIP(r), meta.actor, reason,
 		)
 	})
 }
@@ -750,6 +1187,11 @@ func (s *Server) edgeSecretMiddleware(next http.Handler) http.Handler {
 
 func (s *Server) clientIP(r *http.Request) string {
 	if s.cfg.TrustProxy {
+		if s.cfg.EdgeSharedSecret != "" {
+			if workerIP := strings.TrimSpace(r.Header.Get("X-PQVault-Client-IP")); workerIP != "" {
+				return workerIP
+			}
+		}
 		if cfIP := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cfIP != "" {
 			return cfIP
 		}
@@ -769,6 +1211,16 @@ func (s *Server) withRateLimit(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !s.limiter.allow(s.clientIP(r)) {
 			writeErr(w, http.StatusTooManyRequests, "too many authentication attempts; try again shortly")
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) withSDKRateLimit(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.sdkLimiter.allow(s.clientIP(r)) {
+			writeErr(w, http.StatusTooManyRequests, "rate limit exceeded; try again shortly")
 			return
 		}
 		next(w, r)

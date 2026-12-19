@@ -186,8 +186,8 @@ func GenerateHybridKeypair() (*HybridKeypair, error) {
 		return nil, fmt.Errorf("generate ml-kem-768 key: %w", err)
 	}
 
-	xPub := xPriv.PublicKey().Bytes()         // 32 bytes
-	pqPub := pqDk.EncapsulationKey().Bytes()  // 1184 bytes
+	xPub := xPriv.PublicKey().Bytes()        // 32 bytes
+	pqPub := pqDk.EncapsulationKey().Bytes() // 1184 bytes
 	pubBuf := make([]byte, 0, len(xPub)+len(pqPub))
 	pubBuf = append(pubBuf, xPub...)
 	pubBuf = append(pubBuf, pqPub...)

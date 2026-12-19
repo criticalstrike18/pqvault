@@ -1,5 +1,9 @@
 import type {
   AuditLog,
+  Connection,
+  ConnectionConfig,
+  ConnectionProvider,
+  DownloadLink,
   HealthInfo,
   HybridKeypair,
   PQBackupEnvelope,
@@ -126,18 +130,87 @@ export const api = {
 
   listTokens: (projectId: string) =>
     request<{ tokens: ServiceToken[] }>(`/v1/projects/${projectId}/tokens`),
-  createToken: (projectId: string, name: string, env: string, scopes: string, ttlDays: number) =>
+  createToken: (
+    projectId: string,
+    name: string,
+    env: string,
+    scopes: string,
+    ttlDays: number,
+    allowedIPs = "",
+  ) =>
     request<{ plaintext_token: string; token: ServiceToken }>(`/v1/projects/${projectId}/tokens`, {
       method: "POST",
-      body: JSON.stringify({ name, env, scopes, ttl_days: ttlDays }),
+      body: JSON.stringify({ name, env, scopes, allowed_ips: allowedIPs, ttl_days: ttlDays }),
     }),
+  rotateToken: (projectId: string, tokenId: string, graceHours: number) =>
+    request<{ plaintext_token: string; token: ServiceToken; previous_token: ServiceToken }>(
+      `/v1/projects/${projectId}/tokens/${tokenId}/rotate`,
+      {
+        method: "POST",
+        body: JSON.stringify({ grace_hours: graceHours }),
+      },
+    ),
   revokeToken: (projectId: string, tokenId: string) =>
     request<{ revoked: boolean }>(`/v1/projects/${projectId}/tokens/${tokenId}`, {
       method: "DELETE",
     }),
 
-  listProjectAudit: (projectId: string) =>
-    request<{ audit_logs: AuditLog[] }>(`/v1/projects/${projectId}/audit?limit=80`),
+  createDownloadLink: (projectId: string, env: string, format: "dotenv" | "json", ttlMinutes: number) =>
+    request<{ token: string; download_path: string; link: DownloadLink }>(
+      `/v1/projects/${projectId}/download-links`,
+      {
+        method: "POST",
+        body: JSON.stringify({ env, format, ttl_minutes: ttlMinutes }),
+      },
+    ),
+
+  listConnections: (projectId: string) =>
+    request<{ connections: Connection[] }>(`/v1/projects/${projectId}/connections`),
+  createConnection: (
+    projectId: string,
+    payload: {
+      name: string;
+      env: string;
+      provider: ConnectionProvider;
+      config: ConnectionConfig;
+      api_token: string;
+      auto_sync: boolean;
+    },
+  ) =>
+    request<{ connection: Connection }>(`/v1/projects/${projectId}/connections`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateConnection: (
+    projectId: string,
+    connId: string,
+    payload: {
+      name: string;
+      env: string;
+      config: ConnectionConfig;
+      api_token?: string;
+      auto_sync: boolean;
+    },
+  ) =>
+    request<{ connection: Connection }>(`/v1/projects/${projectId}/connections/${connId}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  deleteConnection: (projectId: string, connId: string) =>
+    request<{ deleted: boolean }>(`/v1/projects/${projectId}/connections/${connId}`, {
+      method: "DELETE",
+    }),
+  syncConnection: (projectId: string, connId: string) =>
+    request<{ synced: number; deleted: number; connection?: Connection }>(
+      `/v1/projects/${projectId}/connections/${connId}/sync`,
+      { method: "POST" },
+    ),
+
+  listProjectAudit: (projectId: string, actionPrefix = "") => {
+    const qs = new URLSearchParams({ limit: "100" });
+    if (actionPrefix) qs.set("action", actionPrefix);
+    return request<{ audit_logs: AuditLog[] }>(`/v1/projects/${projectId}/audit?${qs.toString()}`);
+  },
 
   syncCloudflare: (projectId: string, env: string, accountId: string, scriptName: string, apiToken: string) =>
     request<{ synced: number; script_name: string; env: string }>(

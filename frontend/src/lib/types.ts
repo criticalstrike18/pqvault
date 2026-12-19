@@ -62,10 +62,47 @@ export interface ServiceToken {
   name: string;
   token_prefix: string;
   scopes: string;
+  allowed_ips: string;
   expires_at: string | null;
   last_used_at: string | null;
   revoked_at: string | null;
   created_at: string;
+}
+
+export interface DownloadLink {
+  id: string;
+  project_id: string;
+  env_slug: string;
+  format: string;
+  expires_at: string;
+  used_at: string | null;
+  created_at: string;
+}
+
+export type ConnectionProvider = "cloudflare_worker" | "cloudflare_pages" | "github_actions";
+
+export interface ConnectionConfig {
+  account_id?: string;
+  script_name?: string;
+  project_name?: string;
+  pages_env?: "production" | "preview" | string;
+  repo?: string;
+  delete_removed?: boolean;
+}
+
+export interface Connection {
+  id: string;
+  project_id: string;
+  env_slug: string;
+  name: string;
+  provider: ConnectionProvider;
+  config: ConnectionConfig;
+  auto_sync: boolean;
+  last_synced_at: string | null;
+  last_sync_count: number;
+  last_error: string;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface AuditLog {

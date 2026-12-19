@@ -41,9 +41,31 @@ export default {
       });
     }
 
-    // Verify valid HMAC-signed edge gate cookie on EVERY request (UI + assets + API + health)
+    // Narrow machine pull exceptions:
+    // 1. GET /v1/sdk/secrets — requires a pqv_ bearer/header token (verified by backend + edge secret).
+    // 2. GET /v1/sdk/download/<token> — single-use expiring link (atomic claim on backend).
+    // All UI assets, /health, and management APIs remain behind the browser edge gate cookie.
+    const isMachinePull =
+      request.method === "GET" &&
+      url.pathname === "/v1/sdk/secrets" &&
+      hasMachineToken(request);
+    const isOneTimeDownload =
+      request.method === "GET" &&
+      /^\/v1\/sdk\/download\/pqdl_[A-Za-z0-9_-]{20,128}$/.test(url.pathname);
+
+    if (isMachinePull || isOneTimeDownload) {
+      return proxyToBackend(request, url, env);
+    }
+
+    // Verify valid HMAC-signed edge gate cookie on EVERY other request (UI + assets + API + health)
     const authorized = await verifyGateCookie(request.headers.get("Cookie") || "", gateSigningKey);
     if (!authorized) {
+      if (request.method === "GET" && url.pathname === "/v1/sdk/secrets") {
+        return Response.json(
+          { error: "missing service token" },
+          { status: 401, headers: { "Cache-Control": "no-store", "X-Robots-Tag": "noindex" } },
+        );
+      }
       if (url.pathname === "/health" || url.pathname.startsWith("/v1/")) {
         return Response.json(
           { error: "edge gate authentication required" },
@@ -96,6 +118,16 @@ async function handleGateSubmit(
   });
 }
 
+function hasMachineToken(request: Request): boolean {
+  const auth = (request.headers.get("Authorization") || "").trim();
+  if (auth.toLowerCase().startsWith("bearer ")) {
+    const tok = auth.slice(7).trim();
+    if (tok.startsWith("pqv_")) return true;
+  }
+  const hdr = (request.headers.get("X-PQVault-Token") || "").trim();
+  return hdr.startsWith("pqv_");
+}
+
 async function proxyToBackend(request: Request, url: URL, env: Env): Promise<Response> {
   const origin = (env.BACKEND_ORIGIN || "").trim().replace(/\/+$/, "");
   if (!origin) {
@@ -106,12 +138,17 @@ async function proxyToBackend(request: Request, url: URL, env: Env): Promise<Res
   }
 
   const targetUrl = `${origin}${url.pathname}${url.search}`;
+  const realClientIP = (request.headers.get("cf-connecting-ip") || "").trim();
   const headers = new Headers(request.headers);
   headers.delete("host");
   headers.delete("cf-connecting-ip");
   headers.delete("cookie");
   headers.delete("x-pqvault-edge-secret");
+  headers.delete("x-pqvault-client-ip");
 
+  if (realClientIP) {
+    headers.set("X-PQVault-Client-IP", realClientIP);
+  }
   const edgeSecret = (env.EDGE_SHARED_SECRET || "").trim();
   if (edgeSecret) {
     headers.set("X-PQVault-Edge-Secret", edgeSecret);
@@ -222,7 +259,7 @@ function fromBase64Url(str: string): Uint8Array<ArrayBuffer> | null {
 
 function renderGatePage(failed: boolean): Response {
   const errHtml = failed
-    ? `<p style="color:#fca5a5;background:#450a0a;border:1px solid #7f1d1d;padding:10px 12px;border-radius:8px;font-size:13px;margin:0 0 14px;">Invalid edge passcode.</p>`
+    ? `<p style="color:#fca5a5;background:#450a0a;border:1px solid #7f1d1d;padding:0.75rem 0.875rem;border-radius:0.5rem;font-size:0.875rem;margin:0 0 1rem;">Invalid edge passcode.</p>`
     : "";
 
   const html = `<!doctype html>
@@ -230,17 +267,24 @@ function renderGatePage(failed: boolean): Response {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>PQVault Edge Gate</title>
+  <title>Vault Edge Gate</title>
+  <style>
+    html { font-size: 100%; }
+    @media (min-width: 1440px) { html { font-size: 106.25%; } }
+    @media (min-width: 1920px) { html { font-size: 112.5%; } }
+    @media (min-width: 2560px) { html { font-size: 125%; } }
+    @media (min-width: 3200px) { html { font-size: 137.5%; } }
+  </style>
 </head>
-<body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#09090b;color:#f4f4f5;font-family:system-ui,-apple-system,sans-serif;padding:16px;">
-  <form method="POST" action="/_gate" style="width:100%;max-width:360px;background:#18181b;border:1px solid #27272a;border-radius:16px;padding:24px;box-sizing:border-box;">
-    <h1 style="margin:0 0 6px;font-size:16px;font-weight:600;">Private Edge Gate</h1>
-    <p style="margin:0 0 18px;font-size:12px;color:#a1a1aa;">Enter your Cloudflare Worker gate passcode to access PQVault.</p>
+<body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#09090b;color:#f4f4f5;font-family:system-ui,-apple-system,sans-serif;padding:1.25rem;box-sizing:border-box;">
+  <form method="POST" action="/_gate" style="width:100%;max-width:26rem;background:#18181b;border:1px solid #27272a;border-radius:1rem;padding:1.75rem;box-sizing:border-box;">
+    <h1 style="margin:0 0 0.5rem;font-size:1.25rem;font-weight:600;">Private Edge Gate</h1>
+    <p style="margin:0 0 1.25rem;font-size:0.875rem;line-height:1.5;color:#a1a1aa;">Enter your Cloudflare Worker gate passcode to access Vault.</p>
     ${errHtml}
     <input type="password" name="passcode" required autofocus placeholder="Edge passcode"
-      style="width:100%;box-sizing:border-box;padding:10px 12px;border-radius:8px;border:1px solid #3f3f46;background:#09090b;color:#f4f4f5;font-size:14px;margin-bottom:12px;" />
+      style="width:100%;box-sizing:border-box;padding:0.75rem 0.875rem;border-radius:0.5rem;border:1px solid #3f3f46;background:#09090b;color:#f4f4f5;font-size:0.9375rem;margin-bottom:0.875rem;" />
     <button type="submit"
-      style="width:100%;padding:10px 14px;border-radius:8px;border:0;background:#10b981;color:#052e16;font-weight:600;font-size:13px;cursor:pointer;">
+      style="width:100%;padding:0.75rem 1rem;border-radius:0.5rem;border:0;background:#10b981;color:#052e16;font-weight:600;font-size:0.9375rem;cursor:pointer;">
       Unlock Edge Gate
     </button>
   </form>

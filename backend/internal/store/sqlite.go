@@ -3,8 +3,10 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -88,10 +90,59 @@ type ServiceToken struct {
 	Name        string  `json:"name"`
 	TokenPrefix string  `json:"token_prefix"`
 	Scopes      string  `json:"scopes"`
+	AllowedIPs  string  `json:"allowed_ips"`
 	ExpiresAt   *string `json:"expires_at"`
 	LastUsedAt  *string `json:"last_used_at"`
 	RevokedAt   *string `json:"revoked_at"`
 	CreatedAt   string  `json:"created_at"`
+}
+
+type DownloadLink struct {
+	ID        string  `json:"id"`
+	ProjectID string  `json:"project_id"`
+	EnvSlug   string  `json:"env_slug"`
+	Format    string  `json:"format"`
+	ExpiresAt string  `json:"expires_at"`
+	UsedAt    *string `json:"used_at"`
+	CreatedAt string  `json:"created_at"`
+}
+
+// ConnectionConfig stores non-secret target metadata for a push sync connection.
+type ConnectionConfig struct {
+	AccountID     string `json:"account_id,omitempty"`
+	ScriptName    string `json:"script_name,omitempty"`
+	ProjectName   string `json:"project_name,omitempty"`
+	PagesEnv      string `json:"pages_env,omitempty"`
+	Repo          string `json:"repo,omitempty"`
+	DeleteRemoved bool   `json:"delete_removed,omitempty"`
+}
+
+// ConnectionCredentials stores secret provider credentials encrypted with the project DEK.
+type ConnectionCredentials struct {
+	APIToken string `json:"api_token"`
+}
+
+// Connection represents a saved push sync target without exposing secret credentials.
+type Connection struct {
+	ID             string           `json:"id"`
+	ProjectID      string           `json:"project_id"`
+	EnvSlug        string           `json:"env_slug"`
+	Name           string           `json:"name"`
+	Provider       string           `json:"provider"`
+	Config         ConnectionConfig `json:"config"`
+	AutoSync       bool             `json:"auto_sync"`
+	LastSyncedAt   *string          `json:"last_synced_at"`
+	LastSyncCount  int              `json:"last_sync_count"`
+	LastError      string           `json:"last_error"`
+	LastSyncedKeys []string         `json:"-"`
+	CreatedAt      string           `json:"created_at"`
+	UpdatedAt      string           `json:"updated_at"`
+}
+
+// ConnectionWithCreds is for internal backend sync execution only; never serialize directly to HTTP clients.
+type ConnectionWithCreds struct {
+	Connection
+	Credentials ConnectionCredentials
 }
 
 type AuditLog struct {
@@ -205,11 +256,43 @@ CREATE TABLE IF NOT EXISTS service_tokens (
 	token_prefix TEXT NOT NULL,
 	token_hash TEXT NOT NULL UNIQUE,
 	scopes TEXT NOT NULL DEFAULT 'read',
+	allowed_ips TEXT NOT NULL DEFAULT '',
 	expires_at TEXT,
 	last_used_at TEXT,
 	revoked_at TEXT,
 	created_by TEXT NOT NULL,
 	created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS download_links (
+	id TEXT PRIMARY KEY,
+	project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+	env_slug TEXT NOT NULL,
+	token_hash TEXT NOT NULL UNIQUE,
+	format TEXT NOT NULL DEFAULT 'dotenv',
+	expires_at TEXT NOT NULL,
+	used_at TEXT,
+	created_by TEXT NOT NULL,
+	created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS connections (
+	id TEXT PRIMARY KEY,
+	project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+	env_slug TEXT NOT NULL,
+	name TEXT NOT NULL,
+	provider TEXT NOT NULL,
+	config_json TEXT NOT NULL,
+	cred_nonce BLOB NOT NULL,
+	cred_ct BLOB NOT NULL,
+	auto_sync INTEGER NOT NULL DEFAULT 1,
+	last_synced_at TEXT,
+	last_sync_count INTEGER NOT NULL DEFAULT 0,
+	last_error TEXT NOT NULL DEFAULT '',
+	last_synced_keys_json TEXT NOT NULL DEFAULT '[]',
+	created_by TEXT NOT NULL,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS audit_logs (
@@ -226,9 +309,46 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 
 CREATE INDEX IF NOT EXISTS idx_audit_project_created ON audit_logs(project_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_secrets_proj_env ON secrets(project_id, env_slug);
+CREATE INDEX IF NOT EXISTS idx_connections_proj_env ON connections(project_id, env_slug);
 `
-	_, err := s.db.ExecContext(ctx, schema)
-	return err
+	if _, err := s.db.ExecContext(ctx, schema); err != nil {
+		return err
+	}
+	return s.ensureColumn(ctx, "service_tokens", "allowed_ips", "TEXT NOT NULL DEFAULT ''")
+}
+
+func (s *Store) ensureColumn(ctx context.Context, table, column, definition string) error {
+	rows, err := s.db.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return err
+	}
+	found := false
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if name == column {
+			found = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if !found {
+		_, err := s.db.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, column, definition))
+		return err
+	}
+	return nil
 }
 
 func nowISO() string {
@@ -753,7 +873,64 @@ func (s *Store) DeleteSecret(ctx context.Context, projectID, userID, envSlug, ke
 	return nil
 }
 
-func (s *Store) CreateServiceToken(ctx context.Context, projectID, userID, envSlug, name, scopes string, ttlDays int, actorLabel string) (string, *ServiceToken, error) {
+// ValidateAllowedIPs validates and normalizes a comma-separated list of IPv4/IPv6 addresses or CIDR prefixes.
+func ValidateAllowedIPs(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		item := strings.TrimSpace(p)
+		if item == "" {
+			continue
+		}
+		if strings.Contains(item, "/") {
+			pfx, err := netip.ParsePrefix(item)
+			if err != nil {
+				return "", fmt.Errorf("%w: invalid CIDR %q", ErrInvalidInput, item)
+			}
+			out = append(out, pfx.Masked().String())
+		} else {
+			addr, err := netip.ParseAddr(item)
+			if err != nil {
+				return "", fmt.Errorf("%w: invalid IP address %q", ErrInvalidInput, item)
+			}
+			out = append(out, addr.Unmap().String())
+		}
+	}
+	return strings.Join(out, ","), nil
+}
+
+// IPAllowed checks whether clientIP matches an optional comma-separated IP/CIDR allowlist.
+func IPAllowed(allowedCSV, clientIP string) bool {
+	allowedCSV = strings.TrimSpace(allowedCSV)
+	if allowedCSV == "" {
+		return true
+	}
+	addr, err := netip.ParseAddr(strings.TrimSpace(clientIP))
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	for _, part := range strings.Split(allowedCSV, ",") {
+		item := strings.TrimSpace(part)
+		if item == "" {
+			continue
+		}
+		if strings.Contains(item, "/") {
+			if pfx, err := netip.ParsePrefix(item); err == nil && pfx.Contains(addr) {
+				return true
+			}
+		} else if allowedAddr, err := netip.ParseAddr(item); err == nil && allowedAddr.Unmap() == addr {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Store) CreateServiceToken(ctx context.Context, projectID, userID, envSlug, name, scopes, allowedIPs string, ttlDays int, actorLabel string) (string, *ServiceToken, error) {
 	if _, _, err := s.getOwnedProjectDEK(ctx, projectID, userID); err != nil {
 		return "", nil, err
 	}
@@ -769,6 +946,10 @@ func (s *Store) CreateServiceToken(ctx context.Context, projectID, userID, envSl
 	}
 	if scopes == "" {
 		scopes = "read"
+	}
+	normIPs, err := ValidateAllowedIPs(allowedIPs)
+	if err != nil {
+		return "", nil, err
 	}
 
 	rawToken, tokenHash, prefix, err := crypto.GenerateToken("pqv_")
@@ -788,9 +969,9 @@ func (s *Store) CreateServiceToken(ctx context.Context, projectID, userID, envSl
 
 	_, err = s.db.ExecContext(
 		ctx,
-		`INSERT INTO service_tokens (id, project_id, env_slug, name, token_prefix, token_hash, scopes, expires_at, created_by, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		id, projectID, envSlug, name, prefix, tokenHash, scopes, expiresAt, actorLabel, now,
+		`INSERT INTO service_tokens (id, project_id, env_slug, name, token_prefix, token_hash, scopes, allowed_ips, expires_at, created_by, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, projectID, envSlug, name, prefix, tokenHash, scopes, normIPs, expiresAt, actorLabel, now,
 	)
 	if err != nil {
 		return "", nil, err
@@ -803,9 +984,114 @@ func (s *Store) CreateServiceToken(ctx context.Context, projectID, userID, envSl
 		Name:        name,
 		TokenPrefix: prefix,
 		Scopes:      scopes,
+		AllowedIPs:  normIPs,
 		ExpiresAt:   expiresAt,
 		CreatedAt:   now,
 	}, nil
+}
+
+// RotateServiceToken issues a replacement token copying scope/env/allowed_ips and either revokes
+// the previous token immediately (graceHours <= 0) or sets it to expire after graceHours (max 168h).
+func (s *Store) RotateServiceToken(ctx context.Context, projectID, userID, tokenID string, graceHours int, actorLabel string) (string, *ServiceToken, *ServiceToken, error) {
+	if _, _, err := s.getOwnedProjectDEK(ctx, projectID, userID); err != nil {
+		return "", nil, nil, err
+	}
+	if graceHours < 0 || graceHours > 168 {
+		return "", nil, nil, fmt.Errorf("%w: grace_hours must be between 0 and 168", ErrInvalidInput)
+	}
+
+	var old ServiceToken
+	err := s.db.QueryRowContext(
+		ctx,
+		`SELECT id, project_id, env_slug, name, token_prefix, scopes, allowed_ips, expires_at, last_used_at, revoked_at, created_at
+		 FROM service_tokens WHERE id = ? AND project_id = ?`,
+		tokenID, projectID,
+	).Scan(
+		&old.ID, &old.ProjectID, &old.EnvSlug, &old.Name, &old.TokenPrefix, &old.Scopes,
+		&old.AllowedIPs, &old.ExpiresAt, &old.LastUsedAt, &old.RevokedAt, &old.CreatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil, nil, ErrNotFound
+	}
+	if err != nil {
+		return "", nil, nil, err
+	}
+	if old.RevokedAt != nil {
+		return "", nil, nil, fmt.Errorf("%w: cannot rotate a revoked token", ErrInvalidInput)
+	}
+
+	rawToken, tokenHash, prefix, err := crypto.GenerateToken("pqv_")
+	if err != nil {
+		return "", nil, nil, err
+	}
+	newID, err := crypto.NewUUID()
+	if err != nil {
+		return "", nil, nil, err
+	}
+	nowTime := time.Now().UTC()
+	now := nowTime.Format(time.RFC3339)
+
+	var newExpiresAt *string
+	if old.ExpiresAt != nil {
+		if oldExp, perr := time.Parse(time.RFC3339, *old.ExpiresAt); perr == nil {
+			if oldCreated, cerr := time.Parse(time.RFC3339, old.CreatedAt); cerr == nil && oldExp.After(oldCreated) {
+				dur := oldExp.Sub(oldCreated)
+				exp := nowTime.Add(dur).Format(time.RFC3339)
+				newExpiresAt = &exp
+			}
+		}
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(
+		ctx,
+		`INSERT INTO service_tokens (id, project_id, env_slug, name, token_prefix, token_hash, scopes, allowed_ips, expires_at, created_by, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		newID, projectID, old.EnvSlug, old.Name, prefix, tokenHash, old.Scopes, old.AllowedIPs, newExpiresAt, actorLabel, now,
+	); err != nil {
+		return "", nil, nil, err
+	}
+
+	if graceHours == 0 {
+		if _, err := tx.ExecContext(ctx, `UPDATE service_tokens SET revoked_at = ? WHERE id = ?`, now, old.ID); err != nil {
+			return "", nil, nil, err
+		}
+		old.RevokedAt = &now
+	} else {
+		graceExp := nowTime.Add(time.Duration(graceHours) * time.Hour)
+		if old.ExpiresAt != nil {
+			if existing, perr := time.Parse(time.RFC3339, *old.ExpiresAt); perr == nil && existing.Before(graceExp) {
+				graceExp = existing
+			}
+		}
+		expStr := graceExp.Format(time.RFC3339)
+		if _, err := tx.ExecContext(ctx, `UPDATE service_tokens SET expires_at = ? WHERE id = ?`, expStr, old.ID); err != nil {
+			return "", nil, nil, err
+		}
+		old.ExpiresAt = &expStr
+	}
+
+	if err := tx.Commit(); err != nil {
+		return "", nil, nil, err
+	}
+
+	newTok := &ServiceToken{
+		ID:          newID,
+		ProjectID:   projectID,
+		EnvSlug:     old.EnvSlug,
+		Name:        old.Name,
+		TokenPrefix: prefix,
+		Scopes:      old.Scopes,
+		AllowedIPs:  old.AllowedIPs,
+		ExpiresAt:   newExpiresAt,
+		CreatedAt:   now,
+	}
+	return rawToken, newTok, &old, nil
 }
 
 func (s *Store) ListServiceTokens(ctx context.Context, projectID, userID string) ([]ServiceToken, error) {
@@ -814,7 +1100,7 @@ func (s *Store) ListServiceTokens(ctx context.Context, projectID, userID string)
 	}
 	rows, err := s.db.QueryContext(
 		ctx,
-		`SELECT id, project_id, env_slug, name, token_prefix, scopes, expires_at, last_used_at, revoked_at, created_at
+		`SELECT id, project_id, env_slug, name, token_prefix, scopes, allowed_ips, expires_at, last_used_at, revoked_at, created_at
 		 FROM service_tokens
 		 WHERE project_id = ?
 		 ORDER BY created_at DESC`,
@@ -830,7 +1116,7 @@ func (s *Store) ListServiceTokens(ctx context.Context, projectID, userID string)
 		var t ServiceToken
 		if err := rows.Scan(
 			&t.ID, &t.ProjectID, &t.EnvSlug, &t.Name, &t.TokenPrefix, &t.Scopes,
-			&t.ExpiresAt, &t.LastUsedAt, &t.RevokedAt, &t.CreatedAt,
+			&t.AllowedIPs, &t.ExpiresAt, &t.LastUsedAt, &t.RevokedAt, &t.CreatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -858,18 +1144,18 @@ func (s *Store) RevokeServiceToken(ctx context.Context, projectID, userID, token
 	return nil
 }
 
-// ResolveServiceToken validates a bearer service token and returns its metadata if allowed for envSlug & scope.
-func (s *Store) ResolveServiceToken(ctx context.Context, rawToken, envSlug, requiredScope string) (*ServiceToken, *Project, error) {
+// ResolveServiceToken validates a bearer service token and returns its metadata if allowed for envSlug, scope, and clientIP.
+func (s *Store) ResolveServiceToken(ctx context.Context, rawToken, envSlug, requiredScope, clientIP string) (*ServiceToken, *Project, error) {
 	hashHex := crypto.HashToken(rawToken)
 	var tok ServiceToken
 	err := s.db.QueryRowContext(
 		ctx,
-		`SELECT id, project_id, env_slug, name, token_prefix, scopes, expires_at, last_used_at, revoked_at, created_at
+		`SELECT id, project_id, env_slug, name, token_prefix, scopes, allowed_ips, expires_at, last_used_at, revoked_at, created_at
 		 FROM service_tokens WHERE token_hash = ?`,
 		hashHex,
 	).Scan(
 		&tok.ID, &tok.ProjectID, &tok.EnvSlug, &tok.Name, &tok.TokenPrefix, &tok.Scopes,
-		&tok.ExpiresAt, &tok.LastUsedAt, &tok.RevokedAt, &tok.CreatedAt,
+		&tok.AllowedIPs, &tok.ExpiresAt, &tok.LastUsedAt, &tok.RevokedAt, &tok.CreatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil, ErrTokenInvalid
@@ -886,11 +1172,14 @@ func (s *Store) ResolveServiceToken(ctx context.Context, rawToken, envSlug, requ
 			return nil, nil, ErrTokenInvalid
 		}
 	}
+	if !IPAllowed(tok.AllowedIPs, clientIP) {
+		return &tok, nil, fmt.Errorf("%w: source IP %s not allowed for this token", ErrForbidden, clientIP)
+	}
 	if tok.EnvSlug != "*" && tok.EnvSlug != normalizeSlug(envSlug) {
-		return nil, nil, ErrForbidden
+		return &tok, nil, ErrForbidden
 	}
 	if requiredScope != "" && !strings.Contains(tok.Scopes, requiredScope) {
-		return nil, nil, ErrForbidden
+		return &tok, nil, ErrForbidden
 	}
 
 	proj, _, err := s.getOwnedProjectDEK(ctx, tok.ProjectID, "")
@@ -899,6 +1188,369 @@ func (s *Store) ResolveServiceToken(ctx context.Context, rawToken, envSlug, requ
 	}
 	_, _ = s.db.ExecContext(ctx, `UPDATE service_tokens SET last_used_at = ? WHERE id = ?`, nowISO(), tok.ID)
 	return &tok, proj, nil
+}
+
+// CreateDownloadLink creates a single-use, short-lived download token (SHA-256 hashed at rest).
+func (s *Store) CreateDownloadLink(ctx context.Context, projectID, userID, envSlug, format string, ttlMinutes int, actorLabel string) (string, *DownloadLink, error) {
+	if _, _, err := s.getOwnedProjectDEK(ctx, projectID, userID); err != nil {
+		return "", nil, err
+	}
+	envSlug = normalizeSlug(envSlug)
+	if err := s.ensureEnvironmentExists(ctx, projectID, envSlug); err != nil {
+		return "", nil, err
+	}
+	format = strings.ToLower(strings.TrimSpace(format))
+	if format == "" {
+		format = "dotenv"
+	}
+	if format != "dotenv" && format != "json" {
+		return "", nil, fmt.Errorf("%w: format must be 'dotenv' or 'json'", ErrInvalidInput)
+	}
+	if ttlMinutes <= 0 {
+		ttlMinutes = 5
+	}
+	if ttlMinutes > 60 {
+		ttlMinutes = 60
+	}
+
+	rawToken, tokenHash, _, err := crypto.GenerateToken("pqdl_")
+	if err != nil {
+		return "", nil, err
+	}
+	id, err := crypto.NewUUID()
+	if err != nil {
+		return "", nil, err
+	}
+	nowTime := time.Now().UTC()
+	now := nowTime.Format(time.RFC3339)
+	exp := nowTime.Add(time.Duration(ttlMinutes) * time.Minute).Format(time.RFC3339)
+
+	if _, err := s.db.ExecContext(
+		ctx,
+		`INSERT INTO download_links (id, project_id, env_slug, token_hash, format, expires_at, created_by, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, projectID, envSlug, tokenHash, format, exp, actorLabel, now,
+	); err != nil {
+		return "", nil, err
+	}
+	return rawToken, &DownloadLink{
+		ID:        id,
+		ProjectID: projectID,
+		EnvSlug:   envSlug,
+		Format:    format,
+		ExpiresAt: exp,
+		CreatedAt: now,
+	}, nil
+}
+
+// ClaimDownloadLink atomically marks a valid, unexpired, unused download link as used.
+func (s *Store) ClaimDownloadLink(ctx context.Context, rawToken string) (*DownloadLink, *Project, error) {
+	if !strings.HasPrefix(rawToken, "pqdl_") {
+		return nil, nil, ErrTokenInvalid
+	}
+	hashHex := crypto.HashToken(rawToken)
+	now := nowISO()
+
+	var dl DownloadLink
+	err := s.db.QueryRowContext(
+		ctx,
+		`UPDATE download_links
+		 SET used_at = ?
+		 WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?
+		 RETURNING id, project_id, env_slug, format, expires_at, used_at, created_at`,
+		now, hashHex, now,
+	).Scan(&dl.ID, &dl.ProjectID, &dl.EnvSlug, &dl.Format, &dl.ExpiresAt, &dl.UsedAt, &dl.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, ErrTokenInvalid
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	proj, _, err := s.getOwnedProjectDEK(ctx, dl.ProjectID, "")
+	if err != nil {
+		return nil, nil, err
+	}
+	return &dl, proj, nil
+}
+
+func credAAD(projectID, connID, provider string) []byte {
+	return []byte(fmt.Sprintf("connection:%s:%s:%s", projectID, connID, provider))
+}
+
+func (s *Store) CreateConnection(ctx context.Context, projectID, userID, envSlug, name, provider string, cfg ConnectionConfig, creds ConnectionCredentials, autoSync bool, actorLabel string) (*Connection, error) {
+	_, dek, err := s.getOwnedProjectDEK(ctx, projectID, userID)
+	if err != nil {
+		return nil, err
+	}
+	envSlug = normalizeSlug(envSlug)
+	if err := s.ensureEnvironmentExists(ctx, projectID, envSlug); err != nil {
+		return nil, err
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil, fmt.Errorf("%w: connection name required", ErrInvalidInput)
+	}
+	provider = strings.ToLower(strings.TrimSpace(provider))
+	if provider != "cloudflare_worker" && provider != "cloudflare_pages" && provider != "github_actions" {
+		return nil, fmt.Errorf("%w: unsupported provider %q", ErrInvalidInput, provider)
+	}
+	if strings.TrimSpace(creds.APIToken) == "" {
+		return nil, fmt.Errorf("%w: provider api_token is required", ErrInvalidInput)
+	}
+
+	connID, err := crypto.NewUUID()
+	if err != nil {
+		return nil, err
+	}
+	cfgBytes, err := json.Marshal(cfg)
+	if err != nil {
+		return nil, err
+	}
+	credBytes, err := json.Marshal(ConnectionCredentials{APIToken: strings.TrimSpace(creds.APIToken)})
+	if err != nil {
+		return nil, err
+	}
+	nonce, ct, err := crypto.EncryptAESGCM(dek, credBytes, credAAD(projectID, connID, provider))
+	if err != nil {
+		return nil, err
+	}
+
+	now := nowISO()
+	autoInt := 0
+	if autoSync {
+		autoInt = 1
+	}
+	if _, err := s.db.ExecContext(
+		ctx,
+		`INSERT INTO connections (id, project_id, env_slug, name, provider, config_json, cred_nonce, cred_ct, auto_sync, created_by, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		connID, projectID, envSlug, name, provider, string(cfgBytes), nonce, ct, autoInt, actorLabel, now, now,
+	); err != nil {
+		return nil, err
+	}
+	return &Connection{
+		ID:        connID,
+		ProjectID: projectID,
+		EnvSlug:   envSlug,
+		Name:      name,
+		Provider:  provider,
+		Config:    cfg,
+		AutoSync:  autoSync,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}, nil
+}
+
+func (s *Store) ListConnections(ctx context.Context, projectID, userID string) ([]Connection, error) {
+	if _, _, err := s.getOwnedProjectDEK(ctx, projectID, userID); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT id, project_id, env_slug, name, provider, config_json, auto_sync, last_synced_at, last_sync_count, last_error, created_at, updated_at
+		 FROM connections WHERE project_id = ? ORDER BY created_at DESC`,
+		projectID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	conns := []Connection{}
+	for rows.Next() {
+		var c Connection
+		var cfgJSON string
+		var autoInt int
+		if err := rows.Scan(
+			&c.ID, &c.ProjectID, &c.EnvSlug, &c.Name, &c.Provider, &cfgJSON,
+			&autoInt, &c.LastSyncedAt, &c.LastSyncCount, &c.LastError, &c.CreatedAt, &c.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(cfgJSON), &c.Config)
+		c.AutoSync = autoInt != 0
+		conns = append(conns, c)
+	}
+	return conns, rows.Err()
+}
+
+func (s *Store) GetConnectionWithCreds(ctx context.Context, projectID, userID, connID string) (*ConnectionWithCreds, string, error) {
+	proj, dek, err := s.getOwnedProjectDEK(ctx, projectID, userID)
+	if err != nil {
+		return nil, "", err
+	}
+	var c ConnectionWithCreds
+	var cfgJSON, keysJSON string
+	var nonce, ct []byte
+	var autoInt int
+	err = s.db.QueryRowContext(
+		ctx,
+		`SELECT id, project_id, env_slug, name, provider, config_json, cred_nonce, cred_ct, auto_sync, last_synced_at, last_sync_count, last_error, last_synced_keys_json, created_at, updated_at
+		 FROM connections WHERE id = ? AND project_id = ?`,
+		connID, projectID,
+	).Scan(
+		&c.ID, &c.ProjectID, &c.EnvSlug, &c.Name, &c.Provider, &cfgJSON,
+		&nonce, &ct, &autoInt, &c.LastSyncedAt, &c.LastSyncCount, &c.LastError, &keysJSON, &c.CreatedAt, &c.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, "", ErrNotFound
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	_ = json.Unmarshal([]byte(cfgJSON), &c.Config)
+	_ = json.Unmarshal([]byte(keysJSON), &c.LastSyncedKeys)
+	c.AutoSync = autoInt != 0
+
+	plain, err := crypto.DecryptAESGCM(dek, nonce, ct, credAAD(projectID, c.ID, c.Provider))
+	if err != nil {
+		return nil, "", fmt.Errorf("decrypt connection credentials: %w", err)
+	}
+	if err := json.Unmarshal(plain, &c.Credentials); err != nil {
+		return nil, "", err
+	}
+	return &c, proj.CreatedBy, nil
+}
+
+// ListAutoSyncConnections returns all enabled connections for projectID+envSlug with decrypted credentials.
+func (s *Store) ListAutoSyncConnections(ctx context.Context, projectID, envSlug string) ([]ConnectionWithCreds, string, error) {
+	envSlug = normalizeSlug(envSlug)
+	proj, dek, err := s.getOwnedProjectDEK(ctx, projectID, "")
+	if err != nil {
+		return nil, "", err
+	}
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT id, project_id, env_slug, name, provider, config_json, cred_nonce, cred_ct, auto_sync, last_synced_at, last_sync_count, last_error, last_synced_keys_json, created_at, updated_at
+		 FROM connections WHERE project_id = ? AND env_slug = ? AND auto_sync = 1 ORDER BY created_at ASC`,
+		projectID, envSlug,
+	)
+	if err != nil {
+		return nil, "", err
+	}
+	defer rows.Close()
+
+	var out []ConnectionWithCreds
+	for rows.Next() {
+		var c ConnectionWithCreds
+		var cfgJSON, keysJSON string
+		var nonce, ct []byte
+		var autoInt int
+		if err := rows.Scan(
+			&c.ID, &c.ProjectID, &c.EnvSlug, &c.Name, &c.Provider, &cfgJSON,
+			&nonce, &ct, &autoInt, &c.LastSyncedAt, &c.LastSyncCount, &c.LastError, &keysJSON, &c.CreatedAt, &c.UpdatedAt,
+		); err != nil {
+			return nil, "", err
+		}
+		_ = json.Unmarshal([]byte(cfgJSON), &c.Config)
+		_ = json.Unmarshal([]byte(keysJSON), &c.LastSyncedKeys)
+		c.AutoSync = autoInt != 0
+		plain, err := crypto.DecryptAESGCM(dek, nonce, ct, credAAD(projectID, c.ID, c.Provider))
+		if err != nil {
+			return nil, "", fmt.Errorf("decrypt connection %s: %w", c.ID, err)
+		}
+		if err := json.Unmarshal(plain, &c.Credentials); err != nil {
+			return nil, "", err
+		}
+		out = append(out, c)
+	}
+	return out, proj.CreatedBy, rows.Err()
+}
+
+func (s *Store) UpdateConnection(ctx context.Context, projectID, userID, connID, name, envSlug string, cfg ConnectionConfig, newAPIToken string, autoSync bool) (*Connection, error) {
+	_, dek, err := s.getOwnedProjectDEK(ctx, projectID, userID)
+	if err != nil {
+		return nil, err
+	}
+	existing, _, err := s.GetConnectionWithCreds(ctx, projectID, userID, connID)
+	if err != nil {
+		return nil, err
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil, fmt.Errorf("%w: connection name required", ErrInvalidInput)
+	}
+	envSlug = normalizeSlug(envSlug)
+	if err := s.ensureEnvironmentExists(ctx, projectID, envSlug); err != nil {
+		return nil, err
+	}
+
+	apiToken := strings.TrimSpace(newAPIToken)
+	if apiToken == "" {
+		apiToken = existing.Credentials.APIToken
+	}
+	cfgBytes, err := json.Marshal(cfg)
+	if err != nil {
+		return nil, err
+	}
+	credBytes, err := json.Marshal(ConnectionCredentials{APIToken: apiToken})
+	if err != nil {
+		return nil, err
+	}
+	nonce, ct, err := crypto.EncryptAESGCM(dek, credBytes, credAAD(projectID, connID, existing.Provider))
+	if err != nil {
+		return nil, err
+	}
+
+	now := nowISO()
+	autoInt := 0
+	if autoSync {
+		autoInt = 1
+	}
+	if _, err := s.db.ExecContext(
+		ctx,
+		`UPDATE connections SET name = ?, env_slug = ?, config_json = ?, cred_nonce = ?, cred_ct = ?, auto_sync = ?, updated_at = ?
+		 WHERE id = ? AND project_id = ?`,
+		name, envSlug, string(cfgBytes), nonce, ct, autoInt, now, connID, projectID,
+	); err != nil {
+		return nil, err
+	}
+
+	existing.Name = name
+	existing.EnvSlug = envSlug
+	existing.Config = cfg
+	existing.AutoSync = autoSync
+	existing.UpdatedAt = now
+	return &existing.Connection, nil
+}
+
+func (s *Store) DeleteConnection(ctx context.Context, projectID, userID, connID string) error {
+	if _, _, err := s.getOwnedProjectDEK(ctx, projectID, userID); err != nil {
+		return err
+	}
+	res, err := s.db.ExecContext(ctx, `DELETE FROM connections WHERE id = ? AND project_id = ?`, connID, projectID)
+	if err != nil {
+		return err
+	}
+	aff, _ := res.RowsAffected()
+	if aff == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) RecordConnectionSyncResult(ctx context.Context, connID string, syncedCount int, syncedKeys []string, syncErr string) {
+	now := nowISO()
+	if syncErr != "" {
+		if len(syncErr) > 500 {
+			syncErr = syncErr[:500]
+		}
+		_, _ = s.db.ExecContext(
+			ctx,
+			`UPDATE connections SET last_error = ?, updated_at = ? WHERE id = ?`,
+			syncErr, now, connID,
+		)
+		return
+	}
+	if syncedKeys == nil {
+		syncedKeys = []string{}
+	}
+	keysJSON, _ := json.Marshal(syncedKeys)
+	_, _ = s.db.ExecContext(
+		ctx,
+		`UPDATE connections SET last_synced_at = ?, last_sync_count = ?, last_error = '', last_synced_keys_json = ?, updated_at = ? WHERE id = ?`,
+		now, syncedCount, string(keysJSON), now, connID,
+	)
 }
 
 func (s *Store) RecordAudit(ctx context.Context, projectID, actorType, actorLabel, action, target, ipAddr, details string) {
@@ -914,32 +1566,56 @@ func (s *Store) RecordAudit(ctx context.Context, projectID, actorType, actorLabe
 	)
 }
 
-func (s *Store) ListAuditLogs(ctx context.Context, userID, projectID string, limit int) ([]AuditLog, error) {
+func (s *Store) ListAuditLogs(ctx context.Context, userID, projectID, actionPrefix string, limit int) ([]AuditLog, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
+	actionPrefix = strings.TrimSpace(actionPrefix)
+	escapedPrefix := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(actionPrefix)
 	var rows *sql.Rows
 	var err error
 	if projectID != "" {
 		if _, _, err := s.getOwnedProjectDEK(ctx, projectID, userID); err != nil {
 			return nil, err
 		}
-		rows, err = s.db.QueryContext(
-			ctx,
-			`SELECT id, project_id, actor_type, actor_label, action, target, ip_address, details, created_at
-			 FROM audit_logs WHERE project_id = ? ORDER BY created_at DESC LIMIT ?`,
-			projectID, limit,
-		)
+		if actionPrefix != "" {
+			rows, err = s.db.QueryContext(
+				ctx,
+				`SELECT id, project_id, actor_type, actor_label, action, target, ip_address, details, created_at
+				 FROM audit_logs WHERE project_id = ? AND action LIKE ? ESCAPE '\' ORDER BY created_at DESC LIMIT ?`,
+				projectID, escapedPrefix+"%", limit,
+			)
+		} else {
+			rows, err = s.db.QueryContext(
+				ctx,
+				`SELECT id, project_id, actor_type, actor_label, action, target, ip_address, details, created_at
+				 FROM audit_logs WHERE project_id = ? ORDER BY created_at DESC LIMIT ?`,
+				projectID, limit,
+			)
+		}
 	} else {
-		rows, err = s.db.QueryContext(
-			ctx,
-			`SELECT a.id, a.project_id, a.actor_type, a.actor_label, a.action, a.target, a.ip_address, a.details, a.created_at
-			 FROM audit_logs a
-			 LEFT JOIN projects p ON p.id = a.project_id
-			 WHERE p.created_by = ? OR (a.project_id = '' AND a.actor_label = (SELECT email FROM users WHERE id = ?))
-			 ORDER BY a.created_at DESC LIMIT ?`,
-			userID, userID, limit,
-		)
+		if actionPrefix != "" {
+			rows, err = s.db.QueryContext(
+				ctx,
+				`SELECT a.id, a.project_id, a.actor_type, a.actor_label, a.action, a.target, a.ip_address, a.details, a.created_at
+				 FROM audit_logs a
+				 LEFT JOIN projects p ON p.id = a.project_id
+				 WHERE (p.created_by = ? OR (a.project_id = '' AND a.actor_label = (SELECT email FROM users WHERE id = ?)))
+				   AND a.action LIKE ? ESCAPE '\'
+				 ORDER BY a.created_at DESC LIMIT ?`,
+				userID, userID, escapedPrefix+"%", limit,
+			)
+		} else {
+			rows, err = s.db.QueryContext(
+				ctx,
+				`SELECT a.id, a.project_id, a.actor_type, a.actor_label, a.action, a.target, a.ip_address, a.details, a.created_at
+				 FROM audit_logs a
+				 LEFT JOIN projects p ON p.id = a.project_id
+				 WHERE p.created_by = ? OR (a.project_id = '' AND a.actor_label = (SELECT email FROM users WHERE id = ?))
+				 ORDER BY a.created_at DESC LIMIT ?`,
+				userID, userID, limit,
+			)
+		}
 	}
 	if err != nil {
 		return nil, err
